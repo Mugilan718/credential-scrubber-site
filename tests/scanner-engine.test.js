@@ -437,6 +437,66 @@ await test("bonus coverage gained from data-driven code_patterns: Python os.gete
 });
 
 // -----------------------------------------------------------------------
+// redactCodeLine() identifier-boundary parity with engine.py: a
+// code_pattern's suspicious keyword (password/secret/token/apikey/key/
+// credential/auth) must be a genuine whole/snake_case/camelCase segment of
+// the variable name, not merely a substring of an unrelated longer word
+// (mirrors findKeyMatches()'s own camelCase-aware check above, which only
+// ever applied to config keys, not source-code variable literals).
+// -----------------------------------------------------------------------
+
+console.log("\nredactCodeLine() identifier-boundary parity (code_patterns, not just config keys):");
+
+await test("Java: 'author' (contains 'auth') does NOT match", () => {
+  const entries = [];
+  const out = redactCodeLine('String author = "fakeNotASecret1";', "java", 1, "f.java", entries);
+  assert.strictEqual(entries.length, 0);
+  assert.ok(out.includes("fakeNotASecret1"));
+});
+
+await test("Python: 'monkey' (contains 'key') does NOT match", () => {
+  const entries = [];
+  const out = redactCodeLine('monkey = "fakeNotASecret2"', "python", 1, "f.py", entries);
+  assert.strictEqual(entries.length, 0);
+  assert.ok(out.includes("fakeNotASecret2"));
+});
+
+await test("JavaScript: 'keyboard' (contains 'key') does NOT match", () => {
+  const entries = [];
+  const out = redactCodeLine('const keyboard = "fakeNotASecret3";', "javascript", 1, "f.js", entries);
+  assert.strictEqual(entries.length, 0);
+  assert.ok(out.includes("fakeNotASecret3"));
+});
+
+await test("Java: 'secretKey' (camelCase, genuine) still matches", () => {
+  const entries = [];
+  const out = redactCodeLine('String secretKey = "fakeSecretValue1";', "java", 1, "f.java", entries);
+  assert.strictEqual(entries.length, 1);
+  assert.ok(!out.includes("fakeSecretValue1"));
+});
+
+await test("C#: 'dbPassword' (camelCase, genuine) still matches", () => {
+  const entries = [];
+  const out = redactCodeLine('string dbPassword = "fakeSecretValue2";', "csharp", 1, "f.cs", entries);
+  assert.strictEqual(entries.length, 1);
+  assert.ok(!out.includes("fakeSecretValue2"));
+});
+
+await test("JavaScript: 'authToken' (camelCase, genuine) still matches", () => {
+  const entries = [];
+  const out = redactCodeLine('const authToken = "fakeSecretValue3";', "javascript", 1, "f.js", entries);
+  assert.strictEqual(entries.length, 1);
+  assert.ok(!out.includes("fakeSecretValue3"));
+});
+
+await test("Go: 'API_SECRET' (snake/caps, genuine) still matches", () => {
+  const entries = [];
+  const out = redactCodeLine('API_SECRET := "fakeSecretValue4"', "go", 1, "f.go", entries);
+  assert.strictEqual(entries.length, 1);
+  assert.ok(!out.includes("fakeSecretValue4"));
+});
+
+// -----------------------------------------------------------------------
 // PHASE 2 - placeholder mode (typed, numbered placeholders)
 // -----------------------------------------------------------------------
 

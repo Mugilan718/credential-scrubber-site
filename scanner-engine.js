@@ -94,6 +94,94 @@ function compileSharedPattern(source) {
   return new RegExp(cleaned, "i");
 }
 
+// Matches the "\w*(?:kw1|kw2|...)\w*" shape used by most code_patterns to
+// let a suspicious keyword appear anywhere inside a larger variable name,
+// and the "[^"']*(?:kw1|...)[^"']*" shape used by the getenv-style pattern
+// to let a keyword appear anywhere inside a quoted string literal (e.g. an
+// env var name) - mirrors engine.py's _CODE_IDENT_WRAP_WORD/_CODE_IDENT_WRAP_QUOTED.
+const CODE_IDENT_WRAP_WORD = /\\w\*\(\?:([^)]*)\)\\w\*/;
+const CODE_IDENT_WRAP_QUOTED = /\[\^"'\]\*\(\?:([^)]*)\)\[\^"'\]\*/;
+
+// Wraps the suspicious-keyword alternation (and the \w*/[^"']* run around
+// it) in named groups "ident"/"kw" - mirrors engine.py's
+// _bound_code_pattern(). Doesn't change what the pattern matches, but lets
+// passesIdentifierBoundary() below check afterwards that the keyword is a
+// real segment of the identifier/env-var name (the whole thing, a
+// snake_case piece, or a camelCase piece) and not just a substring of an
+// unrelated longer word (e.g. "auth" inside "author", "key" inside
+// "monkey"). A pattern whose source doesn't match either wrap shape (e.g.
+// a custom code_pattern added through the rules editor with a different
+// shape) is returned unchanged - passesIdentifierBoundary() always accepts
+// those, exactly as before this existed.
+function boundCodePattern(raw) {
+  let m = raw.match(CODE_IDENT_WRAP_WORD);
+  if (m) {
+    return raw.replace(m[0], `(?<ident>\\w*(?<kw>${m[1]})\\w*)`);
+  }
+  m = raw.match(CODE_IDENT_WRAP_QUOTED);
+  if (m) {
+    return raw.replace(m[0], `(?<ident>[^"']*(?<kw>${m[1]})[^"']*)`);
+  }
+  return raw;
+}
+
+// One side of a camelCase-aware identifier-boundary check - mirrors
+// engine.py's _char_boundary_ok(): `adjacentChar` (the char just outside
+// the matched keyword, or null at the edge of the identifier) is a valid
+// boundary if there's no adjacent char, if it isn't a letter (digit/
+// underscore/etc. all count as separators), or if it's a letter whose
+// case differs from `keywordChar` (a camelCase transition, e.g. the "i"/"K"
+// join in "apiKey").
+function codeCharBoundaryOk(adjacentChar, keywordChar) {
+  if (adjacentChar == null) return true;
+  if (!/[A-Za-z]/.test(adjacentChar)) return true;
+  return (adjacentChar === adjacentChar.toLowerCase()) !== (keywordChar === keywordChar.toLowerCase());
+}
+
+// Mirrors engine.py's _passes_identifier_boundary(): rejects a code_pattern
+// match whose suspicious keyword ("kw") is merely a substring of an
+// unrelated, longer identifier/env-var name ("ident") rather than a genuine
+// whole word, snake_case segment, or camelCase segment of it. A match whose
+// pattern has no ident/kw groups (see boundCodePattern()) is always
+// accepted. Requires the pattern to have been compiled with the "d"
+// (hasIndices) flag, so named-group start/end offsets are available.
+function passesCodeIdentifierBoundary(match) {
+  const groupIndices = match.indices && match.indices.groups;
+  if (!groupIndices || groupIndices.ident === undefined || groupIndices.kw === undefined) {
+    return true;
+  }
+  const [identStart, identEnd] = groupIndices.ident;
+  const [kwStart, kwEnd] = groupIndices.kw;
+  const text = match.input;
+  const prevChar = kwStart > identStart ? text[kwStart - 1] : null;
+  const nextChar = kwEnd < identEnd ? text[kwEnd] : null;
+  return codeCharBoundaryOk(prevChar, text[kwStart]) && codeCharBoundaryOk(nextChar, text[kwEnd - 1]);
+}
+
+// Like `text.match(pattern)`, but skips over any match rejected by
+// passesCodeIdentifierBoundary() - mirrors engine.py's
+// _find_valid_code_match(). `pattern` itself is never mutated/reused with
+// a "g" flag - a throwaway global clone drives the iteration so callers
+// can keep treating `pattern` as an ordinary single-match pattern.
+function findValidCodeMatch(pattern, text) {
+  const globalPattern = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : pattern.flags + "g");
+  let m;
+  while ((m = globalPattern.exec(text)) !== null) {
+    if (passesCodeIdentifierBoundary(m)) return m;
+    if (m[0].length === 0) globalPattern.lastIndex++;
+  }
+  return null;
+}
+
+// Compiles one code_pattern source string with the identifier-boundary
+// wrapper and the flags passesCodeIdentifierBoundary() needs ("i" - every
+// code_pattern is matched case-insensitively; "d" - hasIndices, for named-
+// group offsets).
+function compileCodePattern(source) {
+  const cleaned = source.startsWith("(?i)") ? source.slice(4) : source;
+  return new RegExp(boundCodePattern(cleaned), "id");
+}
+
 // One side of a strict (config-key-style) boundary check - mirrors
 // engine.py's _strict_boundary_ok(): only a non-alphanumeric char (or no
 // char at all) counts as a separator, no camelCase allowance, since
@@ -178,10 +266,14 @@ const VALUE_PATTERNS = (SHARED_RULES && SHARED_RULES.value_patterns)
 const CODE_PATTERNS = (SHARED_RULES && SHARED_RULES.code_patterns)
   ? Object.fromEntries(
       Object.entries(SHARED_RULES.code_patterns).map(([lang, patterns]) => [
-        lang, patterns.map(compileSharedPattern),
+        lang, patterns.map(compileCodePattern),
       ])
     )
-  : FALLBACK_CODE_PATTERNS;
+  : Object.fromEntries(
+      Object.entries(FALLBACK_CODE_PATTERNS).map(([lang, patterns]) => [
+        lang, patterns.map((re) => compileCodePattern(re.source)),
+      ])
+    );
 
 // The high-confidence subset of VALUE_PATTERNS applied to a file
 // classifyFile() doesn't recognize (see scanFiles()'s classification===null
@@ -766,13 +858,19 @@ function redactCodeLine(line, lang, lineNo, filename, reportEntries, registry = 
   const patterns = CODE_PATTERNS[lang] || [];
 
   for (const pattern of patterns) {
-    const m = modified.match(pattern);
-    if (m && m[1] !== undefined && m[1].trim() !== "") {
-      const literalValue = m[1];
-      const start = m.index + m[0].indexOf(m[1]);
+    const m = findValidCodeMatch(pattern, modified);
+    // The literal string value is always the LAST capturing group, whether
+    // or not boundCodePattern() prefixed it with its ident/kw groups -
+    // mirrors engine.py's `match.group(match.re.groups)`. Those two groups
+    // (when present) are never the value itself, so this stays correct
+    // whether a pattern was boundary-wrapped or not.
+    const literalGroupIndex = m ? m.length - 1 : -1;
+    if (m && literalGroupIndex >= 1 && m[literalGroupIndex] !== undefined && m[literalGroupIndex].trim() !== "") {
+      const literalValue = m[literalGroupIndex];
+      const start = m.index + m[0].indexOf(literalValue);
       let replacement;
       if (registry) {
-        const precedingText = m[0].slice(0, m[0].indexOf(m[1]));
+        const precedingText = m[0].slice(0, m[0].indexOf(literalValue));
         replacement = registry.getOrCreate(categoryForCodeKeyword(extractCodeKeyword(precedingText)), literalValue);
       } else {
         replacement = MASK;
