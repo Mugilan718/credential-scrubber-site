@@ -53,7 +53,7 @@ const CONFIG_EXTENSIONS = new Set([".properties", ".yml", ".yaml", ".json", ".xm
 const CODE_EXTENSIONS = {
   ".java": "java", ".py": "python",
   ".js": "javascript", ".jsx": "javascript", ".ts": "javascript", ".tsx": "javascript",
-  ".go": "go", ".cs": "csharp",
+  ".go": "go", ".cs": "csharp", ".dart": "dart",
 };
 const CONFIG_FILENAMES = new Set([".env"]);
 const SKIP_DIRS = new Set([".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build", ".idea", ".vscode"]);
@@ -239,6 +239,11 @@ const FALLBACK_CODE_PATTERNS = {
   javascript: [/(?:const|let|var)\s+\w*(?:password|secret|token|apikey|api_key|key|credential|auth)\w*\s*(?::\s*[\w<>|]+\s*)?=\s*[`"']([^`"']*)[`"']/i],
   go: [/\w*(?:password|secret|token|apikey|api_key|key|credential|auth)\w*\s*:?=\s*"([^"]*)"/i],
   csharp: [/(?:string|var)\s+\w*(?:password|secret|token|apikey|api_key|key|credential|auth)\w*\s*=\s*"([^"]*)"/i],
+  dart: [
+    /(?<!\w)(?:(?:const|final|var|late|static)\s+)*(?:[A-Za-z_][\w.]*(?:<[^=;\n]*>)?\??\s+)?\w*(?:password|secret|token|apikey|api_key|key|credential|auth)\w*\s*=\s*(?:r["']|["'](?!(?:\$\w+|\$\{[^}\n]*\})+["']))((?:(?<=")[^"\n]+(?=")|(?<=')[^'\n]+(?=')))["']/i,
+    /(?:^|[(,])\s*\w*(?:password|secret|token|apikey|api_key|key|credential|auth)\w*\s*:\s*(?:r["']|["'](?!(?:\$\w+|\$\{[^}\n]*\})+["']))((?:(?<=")[^"\n]+(?=")|(?<=')[^'\n]+(?=')))["']/i,
+    /["']\w*(?:password|secret|token|apikey|api_key|key|credential|auth)\w*["']\s*:\s*(?:r["']|["'](?!(?:\$\w+|\$\{[^}\n]*\})+["']))((?:(?<=")[^"\n]+(?=")|(?<=')[^'\n]+(?=')))["']/i,
+  ],
 };
 
 const FALLBACK_PLACEHOLDER_ALLOWLIST = [
@@ -900,7 +905,7 @@ function redactCodeLine(line, lang, lineNo, filename, reportEntries, registry = 
 // typed-placeholder mode for multiline is a later phase.
 // ---------------------------------------------------------------------
 
-const PLUS_CONCAT_LANGS = new Set(["java", "javascript", "csharp", "go"]); // matches engine.py's PLUS_CONCAT_LANGS
+const PLUS_CONCAT_LANGS = new Set(["java", "javascript", "csharp", "go", "dart"]); // matches engine.py's PLUS_CONCAT_LANGS
 
 const PY_ASSIGN_OPEN = /^\s*([A-Za-z_]\w*)\s*=\s*\(\s*$/;
 const PY_FRAGMENT = /^\s*["']([^"']*)["']\s*$/;

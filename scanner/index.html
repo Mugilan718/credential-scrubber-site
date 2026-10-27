@@ -317,13 +317,15 @@
       <li>Scan history, the ignore list, and any rule edits are stored only in this one browser, on this one device — nothing syncs across browsers or devices, and it's lost if you clear this site's browser data.</li>
       <li>Sanitizing is a deliberate multi-step flow: filter which files to scan → review/ignore findings (and "Scan again" to refresh, if needed) → "Generate sanitized file" → "Download" appears for that specific generated copy. Changing anything afterward — an ignore, a restore, or another scan — marks that generated copy stale and requires regenerating before you can download.</li>
       <li>"Scan again" re-reads the folder fresh from disk only when it was opened via "Remember a folder for next time" (Chrome/Edge's File System Access API). For a folder provided by drag-and-drop or "Choose folder," there's no way to silently re-read it, so "Scan again" re-scans the same in-memory copy — edits made on disk since then won't be reflected until you choose the folder again.</li>
+      <li>Dart detection doesn't cover a triple-quoted string (<code>'''...'''</code>/<code>"""..."""</code> — skipped entirely), a string value containing an escaped quote character (can be matched incorrectly, masking only part of the value), or adjacent string literals with no <code>+</code> between them (not reconstructed as one value).</li>
+      <li>In any supported language, a constant whose name looks like a secret (for example <code>tokenType</code> or <code>apiKeyHeader</code>) is masked even when its value isn't secret — use the Ignore button on that finding.</li>
     </ul>
   </section>
 
 </main>
 
 <footer class="scanner-footer">
-  <p>This browser version covers single-line detection across config files and code, plus multi-line concatenated secrets in Python, Java, JavaScript/TypeScript, C#, and Go (both <code>var name Type = "..."</code> and <code>name := "..."</code> forms, matching the desktop app). For project history, use the <a href="../index.html#get-it">downloadable app</a>.</p>
+  <p>This browser version covers single-line detection across config files and code, plus multi-line concatenated secrets in Python, Java, JavaScript/TypeScript, C#, Go (both <code>var name Type = "..."</code> and <code>name := "..."</code> forms, matching the desktop app), and Dart. For project history, use the <a href="../index.html#get-it">downloadable app</a>.</p>
 </footer>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>

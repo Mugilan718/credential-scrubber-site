@@ -283,6 +283,74 @@ await test("Go chain without a lang hint is not terminated (guards the relaxed n
   assert.ok(lines.join("\n").includes("fakeNoTerm123"));
 });
 
+// -----------------------------------------------------------------------
+// Dart support: declaration, named-argument, and quoted-map-key
+// code_patterns, plus '+' concatenation via PLUS_CONCAT_LANGS.
+// -----------------------------------------------------------------------
+
+console.log("\nDart code_patterns and '+' concatenation:");
+
+await test("Dart: variable declaration with a suspicious name is masked", () => {
+  const entries = [];
+  const out = redactCodeLine('final String apiKey = "fakeDartSecret1";', "dart", 1, "f.dart", entries);
+  assert.ok(!out.includes("fakeDartSecret1"));
+  assert.strictEqual(entries.length, 1);
+});
+
+await test("Dart: suspicious named constructor argument is masked", () => {
+  const entries = [];
+  const out = redactCodeLine('final client = ApiClient(apiKey: "fakeDartSecret2");', "dart", 1, "f.dart", entries);
+  assert.ok(!out.includes("fakeDartSecret2"));
+  assert.strictEqual(entries.length, 1);
+});
+
+await test("Dart: suspicious quoted map key is masked", () => {
+  const entries = [];
+  const out = redactCodeLine('final config = {"apiKey": "fakeDartSecret3"};', "dart", 1, "f.dart", entries);
+  assert.ok(!out.includes("fakeDartSecret3"));
+  assert.strictEqual(entries.length, 1);
+});
+
+await test("Dart: '+' concatenated secret across lines is masked", () => {
+  const lines = [
+    'final apiKey = "fakeDartPart1" +',
+    '    "fakeDartPart2";',
+  ];
+  const entries = [];
+  scanMultilinePlus(lines, "f.dart", entries, null, "dart");
+  const joined = lines.join("\n");
+  assert.ok(!joined.includes("fakeDartPart1"));
+  assert.ok(!joined.includes("fakeDartPart2"));
+  assert.strictEqual(entries.length, 2);
+});
+
+await test("Dart near-miss: a bare declaration with no assignment is not matched", () => {
+  const entries = [];
+  const out = redactCodeLine("String password;", "dart", 1, "f.dart", entries);
+  assert.strictEqual(entries.length, 0);
+});
+
+await test("Dart near-miss: an empty string value is not matched", () => {
+  const entries = [];
+  const out = redactCodeLine('final String token = "";', "dart", 1, "f.dart", entries);
+  assert.strictEqual(entries.length, 0);
+  assert.ok(out.includes('""'));
+});
+
+await test("Dart near-miss: a value that's only a single string interpolation is not matched", () => {
+  const entries = [];
+  const out = redactCodeLine("final password = '$token';", "dart", 1, "f.dart", entries);
+  assert.strictEqual(entries.length, 0);
+  assert.ok(out.includes("$token"));
+});
+
+await test("Dart near-miss: a variable name with no suspicious keyword segment ('appName') is not matched", () => {
+  const entries = [];
+  const out = redactCodeLine('final appName = "MyCoolApp";', "dart", 1, "f.dart", entries);
+  assert.strictEqual(entries.length, 0);
+  assert.ok(out.includes("MyCoolApp"));
+});
+
 console.log("\nFull pipeline (scanFiles) - multiline integrates correctly with single-line pass:");
 
 await test("scanFiles(): Python file with both a multiline secret and a single-line secret - both caught, no double-processing", () => {

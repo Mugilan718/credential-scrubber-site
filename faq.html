@@ -147,17 +147,41 @@
       <summary>Which languages and file types does it check?</summary>
       <div class="faq-answer">
         <p><strong>Full detection</strong> (variable/key names and value
-        patterns): Java, Python, JavaScript/TypeScript, Go, and C# source
-        code, plus these config formats: <code>.properties</code>,
+        patterns): Java, Python, JavaScript/TypeScript, Go, C#, and Dart
+        source code, plus these config formats: <code>.properties</code>,
         <code>.yml</code>/<code>.yaml</code>, <code>.json</code>,
         <code>.xml</code>, <code>.config</code>, <code>.ini</code>,
-        <code>.conf</code>, <code>.cfg</code>, and <code>.env</code>.</p>
+        <code>.conf</code>, <code>.cfg</code>, and <code>.env</code>.
+        Dart adds three patterns beyond the other languages' single
+        declaration form: a suspicious variable declaration
+        (<code>final String apiKey = "...";</code>), a suspicious named
+        constructor/function argument (<code>ApiClient(apiKey:
+        "...")</code>), and a suspicious quoted map key
+        (<code>{"apiKey": "..."}</code>). A Dart string value that's
+        <strong>only</strong> a single interpolation
+        (<code>'$token'</code> or <code>'${token}'</code>) is treated as
+        a reference to an existing variable, not a literal secret, and is
+        left alone. <strong>Not covered</strong> for Dart: a triple-quoted
+        string (<code>'''...'''</code> or <code>"""..."""</code>) is
+        skipped entirely (left untouched, not flagged); a string value
+        containing an escaped quote character can be matched
+        <em>incorrectly</em> - the match stops at the escaped quote,
+        masking only part of the value and leaving the rest in
+        cleartext, rather than being cleanly skipped; and adjacent
+        string literals placed side by side with no <code>+</code>
+        between them are not reconstructed as one value - only the
+        first literal, if it directly follows the suspicious name, is
+        caught on its own.</p>
         <p><strong>Multi-line split-string detection</strong> (a secret
         built up across several lines): Python's parenthesized-string
-        style, and Java/JavaScript-TypeScript/C#/Go's
+        style, and Java/JavaScript-TypeScript/C#/Go/Dart's
         <code>+</code>-operator style. <strong>Not covered:</strong> a
         JavaScript/TypeScript template literal that spans multiple
         lines.</p>
+        <p>In any of these languages, a constant whose name looks like a
+        secret (for example <code>tokenType</code> or
+        <code>apiKeyHeader</code>) is masked even when its value isn't
+        secret, and the scanner's Ignore button handles those.</p>
         <p><strong>Any other file type</strong> (a lockfile,
         <code>Dockerfile</code>, <code>.rb</code> script, README, etc. -
         neither extension/filename is recognized): both products now
