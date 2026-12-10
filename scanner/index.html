@@ -340,8 +340,8 @@
   <section class="known-limitations-panel">
     <h2><span class="section-badge section-badge-violet"><svg class="icon icon-md panel-title-icon"><use href="#icon-alert"/></svg></span> Known limitations</h2>
     <ul class="known-limitations-list">
-      <li>No git-diff/changed-files scanning here — every scan is a full pass over whatever folder you give it. (The downloadable desktop app has a git changed-files mode.)</li>
-      <li>An unquoted YAML value's mask isn't force-quoted the way the desktop app does it. A bare <code>*</code> is YAML's alias syntax, so redacting an unquoted YAML scalar can, in rare cases, produce invalid YAML.</li>
+      <li>No git-diff/changed-files scanning here — every scan is a full pass over whatever folder you give it.</li>
+      <li>An unquoted YAML value's mask isn't force-quoted. A bare <code>*</code> is YAML's alias syntax, so redacting an unquoted YAML scalar can, in rare cases, produce invalid YAML.</li>
       <li>Scan history, the ignore list, and any rule edits are stored only in this one browser, on this one device — nothing syncs across browsers or devices, and it's lost if you clear this site's browser data.</li>
       <li>Sanitizing is a deliberate multi-step flow: filter which files to scan → review/ignore findings (and "Scan again" to refresh, if needed) → "Generate sanitized file" → "Download" appears for that specific generated copy. Changing anything afterward — an ignore, a restore, or another scan — marks that generated copy stale and requires regenerating before you can download.</li>
       <li>"Scan again" re-reads the folder fresh from disk only when it was opened via "Remember a folder for next time" (Chrome/Edge's File System Access API). For a folder provided by drag-and-drop or "Choose folder," there's no way to silently re-read it, so "Scan again" re-scans the same in-memory copy — edits made on disk since then won't be reflected until you choose the folder again.</li>
@@ -355,7 +355,7 @@
 </main>
 
 <footer class="scanner-footer">
-  <p>This browser version covers single-line detection across config files and code, plus multi-line concatenated secrets in Python, Java, JavaScript/TypeScript, C#, Go (both <code>var name Type = "..."</code> and <code>name := "..."</code> forms, matching the desktop app), and Dart. For project history, use the <a href="../index.html#get-it">downloadable app</a>.</p>
+  <p>This browser version covers single-line detection across config files and code, plus multi-line concatenated secrets in Python, Java, JavaScript/TypeScript, C#, Go (both <code>var name Type = "..."</code> and <code>name := "..."</code> forms), and Dart.</p>
 </footer>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>

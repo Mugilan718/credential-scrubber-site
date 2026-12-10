@@ -4,14 +4,14 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Credential Scrubber — Frequently Asked Questions</title>
-<meta name="description" content="Answers to common questions about the Credential Scrubber online scanner and desktop app: what gets uploaded, how to verify your download, what Ignore does, and more." />
+<meta name="description" content="Answers to common questions about the Credential Scrubber online scanner: what gets uploaded, what Ignore does, and more." />
 <link rel="canonical" href="https://mugilan718.github.io/credential-scrubber-site/faq.html" />
 <link rel="icon" type="image/svg+xml" href="favicon.svg" />
 <meta name="theme-color" content="#0A0E17" />
 <meta property="og:type" content="website" />
 <meta property="og:site_name" content="Credential Scrubber" />
 <meta property="og:title" content="Credential Scrubber — Frequently Asked Questions" />
-<meta property="og:description" content="Answers to common questions about the Credential Scrubber online scanner and desktop app: what gets uploaded, how to verify your download, what Ignore does, and more." />
+<meta property="og:description" content="Answers to common questions about the Credential Scrubber online scanner: what gets uploaded, what Ignore does, and more." />
 <meta property="og:url" content="https://mugilan718.github.io/credential-scrubber-site/faq.html" />
 <meta property="og:image" content="https://mugilan718.github.io/credential-scrubber-site/og-image.png" />
 <meta property="og:image:width" content="1200" />
@@ -19,7 +19,7 @@
 <meta property="og:image:alt" content="Credential Scrubber: a shield icon with two redaction bars, next to the tagline 'Mask hardcoded secrets before you share code with AI'" />
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:title" content="Credential Scrubber — Frequently Asked Questions" />
-<meta name="twitter:description" content="Answers to common questions about the Credential Scrubber online scanner and desktop app: what gets uploaded, how to verify your download, what Ignore does, and more." />
+<meta name="twitter:description" content="Answers to common questions about the Credential Scrubber online scanner: what gets uploaded, what Ignore does, and more." />
 <meta name="twitter:image" content="https://mugilan718.github.io/credential-scrubber-site/og-image.png" />
 <meta name="twitter:image:alt" content="Credential Scrubber: a shield icon with two redaction bars, next to the tagline 'Mask hardcoded secrets before you share code with AI'" />
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -73,56 +73,14 @@
     <details class="faq-item" id="code-uploaded">
       <summary>Does my code get uploaded anywhere?</summary>
       <div class="faq-answer">
-        <p><strong>No, not with either version.</strong> The online scanner
+        <p><strong>No.</strong> The online scanner
         runs entirely in your browser - scanning, redaction, and the
         sanitized download are all produced client-side, and nothing is
         sent to a server (that's what the "Runs in your browser — nothing
-        uploaded" badge on the scanner page means literally). The desktop
-        app is a small local web server on your own machine
-        (<code>http://127.0.0.1:5057</code>) with no network calls -
-        everything runs locally, and no data leaves that machine. The
+        uploaded" badge on the scanner page means literally). The
         page itself loads its fonts and the zip library from Google
         Fonts and cdnjs, so those hosts can see that you visited - but
         the files you're scanning are never sent anywhere.</p>
-      </div>
-    </details>
-
-    <details class="faq-item" id="windows-warning">
-      <summary>Why does Windows say the desktop app is unrecognized or block it entirely?</summary>
-      <div class="faq-answer">
-        <p>The <code>.exe</code> is unsigned - code-signing certificates cost
-        money and aren't practical for a small open-source project to
-        maintain. Two different things can happen as a result:</p>
-        <ul>
-          <li><strong>Windows SmartScreen</strong> shows a dismissible
-          "unrecognized publisher" or "Windows protected your PC" warning.
-          This is expected for new, unsigned software and isn't by itself a
-          sign anything is wrong - you can choose to run it anyway after
-          verifying the checksum (see the next question).</li>
-          <li><strong>Smart App Control</strong>, or a managed Application
-          Control (WDAC/AppLocker) policy on a company-managed machine, can
-          block the executable <strong>outright, with no "Run anyway"
-          option</strong>. This is a stricter, non-dismissible response
-          that signing or a new release can't fix. If this happens, use
-          the <a href="scanner/index.html">online scanner</a> instead (no
-          download at all), or build the app yourself from source.</li>
-        </ul>
-      </div>
-    </details>
-
-    <details class="faq-item" id="verify-download">
-      <summary>How do I verify my download is genuine?</summary>
-      <div class="faq-answer">
-        <p>Check its SHA-256 checksum against the value published in that
-        specific release's notes on the
-        <a href="https://github.com/Mugilan718/credential-scrubber/releases/latest">GitHub Releases page</a>.</p>
-        <p>On Windows:</p>
-        <pre><code>certutil -hashfile CredentialScrubber.exe SHA256</code></pre>
-        <p>On Mac/Linux:</p>
-        <pre><code>shasum -a 256 CredentialScrubber.exe</code></pre>
-        <p>If the output doesn't match the checksum published for that
-        release, don't run the file - re-download it, and if it still
-        doesn't match, open an issue.</p>
       </div>
     </details>
 
@@ -342,34 +300,19 @@
         Ignored values are kept as a one-way hash, never the real value,
         so a changed value always reappears flagged rather than staying
         silently hidden.</p>
-        <p>In the desktop app, scan history is kept in a local SQLite
-        database in your OS's per-user application-data directory, so it
-        persists across restarts on that machine.</p>
       </div>
     </details>
 
     <details class="faq-item" id="online-vs-desktop">
-      <summary>Online scanner vs. desktop app - what's the difference?</summary>
+      <summary>Is there a desktop app?</summary>
       <div class="faq-answer">
-        <p>Both use the same detection engine and both run entirely
-        locally. The main differences:</p>
-        <ul>
-          <li><strong>Install:</strong> the online scanner needs nothing -
-          open it in a browser. The desktop app is a Windows
-          <code>.exe</code>, or can be run from source on Mac/Linux.</li>
-          <li><strong>Output:</strong> the online scanner produces a
-          downloadable <code>.zip</code> via an explicit "Generate" step.
-          The desktop app writes the sanitized copy directly to an output
-          folder you choose (after a preview step).</li>
-          <li><strong>Git changed-files mode:</strong> only the desktop
-          app has it (scan just what's changed in a git repo, not the
-          whole project every time). The online scanner always does a
-          full pass.</li>
-          <li><strong>History persistence:</strong> the desktop app's
-          history survives restarts via a local database; the online
-          scanner's is per-browser and lost if that browser's site data
-          is cleared.</li>
-        </ul>
+        <p>The Windows app is not currently offered from this site.
+        Everything here is the online scanner: nothing to install, and it
+        runs entirely in your browser.</p>
+        <p>A few things the online scanner doesn't do: it has no git
+        changed-files mode (every scan is a full pass over the folder you
+        give it), and its scan history is kept per-browser, so it's lost if
+        that browser's site data is cleared.</p>
       </div>
     </details>
 

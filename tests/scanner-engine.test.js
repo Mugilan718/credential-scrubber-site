@@ -2036,7 +2036,7 @@ function outputFixture() {
   const bigBytes = Buffer.alloc(2 * 1024 * 1024 + 100, 0x78);
   const scanned = scanFiles([
     { path: "proj/module-a/src/main/resources/application.properties", content: "spring.datasource.password=SuperSecret123!\n" },
-    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_-----FAKEFAKEFAKE1234567890abcd"; }\n' },
+    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_------FAKEFAKEFAKE1234567890abcd"; }\n' },
     { path: "proj/module-a/src/main/resources/config.yml", content: "server:\n  port: 8080\n" },
   ]);
   const skipped = [
