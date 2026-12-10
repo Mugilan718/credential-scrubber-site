@@ -780,10 +780,120 @@ function quoteWrap(value, replacementText) {
   return replacementText;
 }
 
+// Commented-out config lines (website-only for now). A line that begins,
+// after whitespace, with a comment marker - "#", ";", "//", or "!" in a
+// .properties file - or that is a single-line XML comment wrapping one
+// element/attribute pair (<!-- <password>x</password> -->) often holds a
+// real credential someone "disabled" instead of removing. Such a line is
+// masked in place (marker, spacing, quotes and line count kept) ONLY when
+// all of these hold - a narrower rule than for uncommented lines, because
+// commented config is mostly documentation and sample values (measured: a
+// plain "same as uncommented" rule was mostly noise):
+//   - the remainder has a key/value shape (findKeyValue());
+//   - the key matches one of COMMENTED_SECRET_KEY_SOURCES - the secret-type
+//     subset of the existing key_patterns; never host/url/uri/endpoint/ip/
+//     port/cert/keystore-style names, and no bare "key";
+//   - the value doesn't look like a sample (isCommentedSampleValue()):
+//     shorter than 6 characters, contains a space, a lowercase slug with
+//     no digits (generate-with-openssl-rand), the placeholder allowlist, changeme/
+//     changeit/replace_me, a well-known default (admin, root, guest,
+//     postgres, password, secret, test), contains example/change/sample/
+//     dummy, your_*_here, put-your-*, a run of xxx, one repeated character
+//     (****), <...>, ${...}, {{...}}, %...%, %(...)s, [REDACTED], or exactly this
+//     tool's own output (***REDACTED*** / <PASSWORD_1>).
+// Otherwise the line gets exactly what every comment line got before this
+// existed: redactValuePatternsOnly() on the whole line, so strong value
+// shapes (AWS keys, GitHub/Slack tokens, JWTs, URLs with credentials,
+// private keys) are still caught regardless of the key name. Free text
+// ("# the password is hunter2", "# old password: X") and values with
+// spaces stay undetectable.
+const CONFIG_LINE_COMMENT = /^(?<lead>\s*(?:#+|;+|\/\/+|!)\s*)(?<body>\S.*)$/;
+const CONFIG_XML_COMMENT = /^(?<lead>\s*<!--\s*)(?<body><[^>]*>.*?)(?<tail>\s*-->\s*)$/;
+const COMMENTED_SECRET_KEY_SOURCES = new Set([
+  "password", "passwd", "pwd", "secret", "token", "api[_-]?key", "apikey",
+  "access[_-]?key", "private[_-]?key", "client[_-]?secret", "credential",
+  "db\\.password", "encryption[_-]?key", "signing[_-]?key", "session[_-]?key",
+]);
+// Shorter commented values ("dev", "local") are treated as samples.
+const COMMENTED_MIN_VALUE_LENGTH = 6;
+const COMMENTED_SAMPLE_WORDS = new Set(["changeme", "changeit", "replace_me", "replaceme"]);
+// Well-known default credentials - skipped in COMMENTED lines only (an
+// uncommented password=admin is still masked, like any key-name match).
+const COMMENTED_DEFAULT_VALUES = new Set(["admin", "root", "guest", "postgres", "password", "secret", "test"]);
+// A commented value containing one of these words reads as documentation
+// ("please-change-this-secret", AWS's "...EXAMPLEKEY"). Commented lines
+// only - and a real password containing one of them in a comment is missed.
+const COMMENTED_SAMPLE_SUBSTRING = /example|change|sample|dummy/i;
+
+function splitConfigComment(line, filename) {
+  const xml = CONFIG_XML_COMMENT.exec(line);
+  if (xml) return { lead: xml.groups.lead, body: xml.groups.body, tail: xml.groups.tail };
+  const m = CONFIG_LINE_COMMENT.exec(line);
+  if (!m) return null;
+  if (m.groups.lead.trim() === "!" && !/\.properties$/i.test(filename || "")) return null;
+  return { lead: m.groups.lead, body: m.groups.body, tail: "" };
+}
+
+/**
+ * A value that is EXACTLY this tool's own output - MASK or one complete
+ * "<CATEGORY_N>" placeholder token, optionally in one pair of quotes - so
+ * re-scanning an already-sanitized file adds no findings. Anything more
+ * ("***REDACTED***-suffix", "<PASSWORD_1>x") is not, and is masked as usual.
+ */
+function isOwnRedactionToken(value) {
+  const v = value.trim().replace(/^(["'])(.*)\1$/, "$2");
+  return v === MASK || /^<[A-Z_]+_\d+>$/.test(v);
+}
+
+/** Sample/placeholder-looking value in a COMMENTED config line - not masked there. */
+function isCommentedSampleValue(value) {
+  const v = value.trim().replace(/^(["'])(.*)\1$/, "$2");
+  if (v.length < COMMENTED_MIN_VALUE_LENGTH || /\s/.test(v)) return true;
+  // A slug - lowercase words joined by - _ or . with no digits
+  // ("generate-with-openssl-rand") - reads as an instruction, not a secret.
+  // A single word ("hunter2", "letmeinplease") is NOT a slug.
+  if (/^[a-z]+(?:[-_.][a-z]+)+$/.test(v)) return true;
+  const lower = v.toLowerCase();
+  if (isPlaceholder(v) || COMMENTED_SAMPLE_WORDS.has(lower) || COMMENTED_DEFAULT_VALUES.has(lower)) return true;
+  if (COMMENTED_SAMPLE_SUBSTRING.test(v)) return true;
+  if (isOwnRedactionToken(v)) return true;
+  return /^your[_-].*[_-]here$/i.test(v)
+    || /^put[_-]your[_-]/i.test(v)
+    || /^replace[_-]?me$/i.test(v)
+    || /x{3,}/i.test(v)
+    || /^(.)\1*$/.test(v)
+    || /^<.*>$/.test(v)
+    || /^\$\{.*\}$/.test(v)
+    || /^\{\{.*\}\}$/.test(v)
+    || /^%.*%$/.test(v)
+    || /^%\(.*\)s$/.test(v)
+    || /^\[REDACTED\]$/i.test(v);
+}
+
+function redactCommentedConfigLine(line, comment, lineNo, filename, reportEntries, registry) {
+  const [key, value, beforeValue, afterValue] = findKeyValue(comment.body);
+  if (key !== null && !isCommentedSampleValue(value)) {
+    const matched = KEY_PATTERN_SOURCES.filter((src) => COMMENTED_SECRET_KEY_SOURCES.has(src) && keyPatternMatchesStrict(src, key));
+    if (matched.length > 0) {
+      const replacement = registry
+        ? registry.getOrCreate(mostSpecificCategory(matched.map(categoryForKeyPattern)), normalizeValueForIdentity(value))
+        : MASK;
+      reportEntries.push({ file: filename, line: lineNo, key, rule: "key_name_match", before: value, after: replacement });
+      return comment.lead + beforeValue + quoteWrap(value, replacement) + afterValue + comment.tail;
+    }
+  }
+  return redactValuePatternsOnly(line, lineNo, filename, reportEntries, registry);
+}
+
 function redactConfigLine(line, lineNo, filename, reportEntries, registry = null) {
+  const comment = splitConfigComment(line, filename);
+  if (comment) return redactCommentedConfigLine(line, comment, lineNo, filename, reportEntries, registry);
   const [key, value, beforeValue, afterValue] = findKeyValue(line);
   if (key === null) return redactValuePatternsOnly(line, lineNo, filename, reportEntries, registry);
   if (value.trim() === "") return line;
+  // Already this tool's own output (re-scanning a sanitized copy) - nothing
+  // left to mask, so no new finding.
+  if (isOwnRedactionToken(value)) return line;
 
   const matchedPatterns = KEY_PATTERN_SOURCES.filter((src) => keyPatternMatchesStrict(src, key));
 
@@ -858,6 +968,144 @@ function redactValuePatternsOnly(line, lineNo, filename, reportEntries, registry
   return modified;
 }
 
+// ---------------------------------------------------------------------
+// Hardcoded comparisons - WEBSITE-ONLY until mirrored into
+// rules_default.yaml in the app repo; copy these patterns exactly when
+// doing that.
+//
+// Deliberately NOT part of rules-data.js / SHARED_RULES / the FALLBACK_*
+// snapshot above: rules-data.js is regenerated from the app repo, and
+// replacing it must not delete these. Not affected by the rule editor's
+// overrides either.
+//
+// Each pattern matches a secret-looking name compared to a NON-EMPTY
+// string literal: `name == "x"` / `!=` (plus `===`/`!==` in JS/TS), an
+// index form (`sent['password'] == 'x'`, `map["token"] == "x"`), and in
+// Java/C# `name.equals("x")` / `"x".equals(name)` (Java also
+// equalsIgnoreCase). Group 1 (the only capturing group in each source) is
+// the literal's inner text. Only the strong keywords below are used -
+// never bare "key" or "auth".
+//
+// The name must also END with the strong keyword - see comparisonNameOk(),
+// which is part of the rule and must be mirrored along with the patterns:
+// the keyword starts on a camelCase-aware word boundary (same as the
+// code_patterns' check) and is the LAST segment of the name, optionally
+// followed by "Key"/"_key" (secretKey, apiKey, clientSecretKey). So
+// userPassword, db_password, apiToken, clientSecret, sent['password'] and
+// config["password"] count, while passwordHash, passwordField, tokenType,
+// token_type, tokenStatus and secretary don't, and a bare key (e.key,
+// keyName, key == 'x') never does. Measured on realistic fake projects,
+// "keyword anywhere in the name" flagged tokenType == 'Bearer'-style checks
+// constantly; requiring it to be the last segment removed that noise.
+// A name-first pattern only starts at the start of a word, and in JS/TS
+// `typeof name === "string"` is not a comparison against a secret.
+// Empty strings, placeholder-allowlist values, interpolation-only strings
+// (Dart '$x' / '${x}', JS `${x}`), comparisons against a non-literal, and
+// names without a strong keyword (status, type, e.key, mode) never match.
+// Known false positive: a name ending in a keyword that holds something
+// else, e.g. a validation message - errors.password === "tooShort".
+// ---------------------------------------------------------------------
+const COMPARISON_KEYWORDS = ["password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "credential"];
+const COMPARISON_CODE_PATTERNS = {
+  java: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*\"([^\"\\n]+)\"",
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*\\.\\s*equals(?:IgnoreCase)?\\s*\\(\\s*\"([^\"\\n]+)\"\\s*\\)",
+    "(?i)\"([^\"\\n]+)\"\\s*\\.\\s*equals(?:IgnoreCase)?\\s*\\(\\s*(?:\\w+\\.)*\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*\\)",
+  ],
+  python: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*[\"']((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')))[\"']",
+    "(?i)\\[\\s*[\"'][^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*[\"']\\s*\\]\\s*(?:==|!=)\\s*[\"']((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')))[\"']",
+  ],
+  javascript: [
+    "(?i)(?<!\\w)(?<!typeof )\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:===?|!==?)\\s*(?![`\"'](?:\\$\\{[^}\\n]*\\})+[`\"'])[`\"']((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')|(?<=`)[^`\\n]+(?=`)))[`\"']",
+    "(?i)\\[\\s*[\"'][^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*[\"']\\s*\\]\\s*(?:===?|!==?)\\s*(?![`\"'](?:\\$\\{[^}\\n]*\\})+[`\"'])[`\"']((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')|(?<=`)[^`\\n]+(?=`)))[`\"']",
+  ],
+  go: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*[\"`]((?:(?<=\")[^\"\\n]+(?=\")|(?<=`)[^`\\n]+(?=`)))[\"`]",
+    "(?i)\\[\\s*[\"'][^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*[\"']\\s*\\]\\s*(?:==|!=)\\s*[\"`]((?:(?<=\")[^\"\\n]+(?=\")|(?<=`)[^`\\n]+(?=`)))[\"`]",
+  ],
+  csharp: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*\"([^\"\\n]+)\"",
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*\\.\\s*equals\\s*\\(\\s*\"([^\"\\n]+)\"\\s*\\)",
+    "(?i)\"([^\"\\n]+)\"\\s*\\.\\s*equals\\s*\\(\\s*(?:\\w+\\.)*\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*\\)",
+    "(?i)\\[\\s*\"[^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*\"\\s*\\]\\s*(?:==|!=)\\s*\"([^\"\\n]+)\"",
+  ],
+  dart: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*(?:r[\"']|[\"'](?!(?:\\$\\w+|\\$\\{[^}\\n]*\\})+[\"']))((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')))[\"']",
+    "(?i)\\[\\s*[\"'][^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*[\"']\\s*\\]\\s*(?:==|!=)\\s*(?:r[\"']|[\"'](?!(?:\\$\\w+|\\$\\{[^}\\n]*\\})+[\"']))((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')))[\"']",
+  ],
+};
+const COMPARISON_KEYWORD_CATEGORY = {
+  password: "PASSWORD", passwd: "PASSWORD", pwd: "PASSWORD", secret: "GENERIC_SECRET",
+  token: "ACCESS_TOKEN", apikey: "API_KEY", api_key: "API_KEY", credential: "GENERIC_SECRET",
+};
+const COMPARISON_PATTERNS = Object.fromEntries(
+  Object.entries(COMPARISON_CODE_PATTERNS).map(([lang, sources]) => [lang, sources.map(compileCodePattern)])
+);
+
+// The comparison-name rule (see the block comment above): the keyword
+// ("kw" group) begins on a camelCase-aware boundary within the name
+// ("ident" group) and nothing follows it in the name except, optionally,
+// "Key"/"_key".
+const COMPARISON_NAME_SUFFIX = /^_?key$/i;
+function comparisonNameOk(m) {
+  const g = m.indices && m.indices.groups;
+  if (!g || !g.ident || !g.kw) return false;
+  const text = m.input;
+  const [identStart, identEnd] = g.ident;
+  const [kwStart, kwEnd] = g.kw;
+  const prevChar = kwStart > identStart ? text[kwStart - 1] : null;
+  if (!codeCharBoundaryOk(prevChar, text[kwStart])) return false;
+  const rest = text.slice(kwEnd, identEnd);
+  return rest === "" || COMPARISON_NAME_SUFFIX.test(rest);
+}
+
+// The literal of a comparison match: the one capturing group that isn't
+// one of boundCodePattern()'s ident/kw groups (which may come before OR
+// after it - "x".equals(name) has the literal first).
+function comparisonLiteral(m) {
+  const named = m.indices.groups || {};
+  const isNamed = (span) => Object.values(named).some((g) => g && span && g[0] === span[0] && g[1] === span[1]);
+  for (let i = 1; i < m.length; i++) {
+    if (m[i] !== undefined && !isNamed(m.indices[i])) return { value: m[i], start: m.indices[i][0] };
+  }
+  return null;
+}
+
+// Masks every comparison literal on one line (all matches of all patterns,
+// not just the first). Same report-entry shape as redactCodeLine()'s
+// code_patterns, under its own rule name so ignores key on it separately.
+function redactComparisonLiterals(line, lang, lineNo, filename, reportEntries, registry = null) {
+  const patterns = COMPARISON_PATTERNS[lang] || [];
+  const hits = [];
+  for (const pattern of patterns) {
+    const re = new RegExp(pattern.source, pattern.flags + "g");
+    let m;
+    while ((m = re.exec(line)) !== null) {
+      if (m[0].length === 0) { re.lastIndex++; continue; }
+      if (!comparisonNameOk(m)) continue;
+      const lit = comparisonLiteral(m);
+      if (!lit || lit.value.trim() === "" || alreadyRedactedText(lit.value, registry) || isOwnRedactionToken(lit.value) || isPlaceholder(lit.value)) continue;
+      if (hits.some((h) => h.start === lit.start)) continue; // two patterns, same literal
+      const kw = (m.groups && m.groups.kw ? m.groups.kw : "").toLowerCase();
+      hits.push({ start: lit.start, value: lit.value, category: COMPARISON_KEYWORD_CATEGORY[kw] || DEFAULT_CATEGORY });
+    }
+  }
+  hits.sort((a, b) => a.start - b.start);
+  // Placeholders assigned left-to-right; replacements applied right-to-left
+  // so earlier offsets stay valid.
+  const replaced = hits.map((h) => ({ ...h, after: registry ? registry.getOrCreate(h.category, h.value) : MASK }));
+  let modified = line;
+  for (let i = replaced.length - 1; i >= 0; i--) {
+    const h = replaced[i];
+    modified = modified.slice(0, h.start) + h.after + modified.slice(h.start + h.value.length);
+  }
+  for (const h of replaced) {
+    reportEntries.push({ file: filename, line: lineNo, key: "code_literal", rule: "code_comparison_pattern", before: h.value, after: h.after });
+  }
+  return modified;
+}
+
 function redactCodeLine(line, lang, lineNo, filename, reportEntries, registry = null) {
   let modified = line;
   const patterns = CODE_PATTERNS[lang] || [];
@@ -870,7 +1118,7 @@ function redactCodeLine(line, lang, lineNo, filename, reportEntries, registry = 
     // (when present) are never the value itself, so this stays correct
     // whether a pattern was boundary-wrapped or not.
     const literalGroupIndex = m ? m.length - 1 : -1;
-    if (m && literalGroupIndex >= 1 && m[literalGroupIndex] !== undefined && m[literalGroupIndex].trim() !== "") {
+    if (m && literalGroupIndex >= 1 && m[literalGroupIndex] !== undefined && m[literalGroupIndex].trim() !== "" && !isOwnRedactionToken(m[literalGroupIndex])) {
       const literalValue = m[literalGroupIndex];
       const start = m.index + m[0].indexOf(literalValue);
       let replacement;
@@ -884,6 +1132,8 @@ function redactCodeLine(line, lang, lineNo, filename, reportEntries, registry = 
       reportEntries.push({ file: filename, line: lineNo, key: "code_literal", rule: "code_variable_pattern", before: literalValue, after: replacement });
     }
   }
+
+  modified = redactComparisonLiterals(modified, lang, lineNo, filename, reportEntries, registry);
 
   for (const [name, pattern] of VALUE_PATTERNS) {
     const m = modified.match(pattern);
@@ -1358,16 +1608,200 @@ function filterFilesByCheckedPaths(files, checkedPaths) {
  * Pure function: takes plain arrays/iterables of path strings, returns a
  * new Set, never mutates any input.
  */
-function reapplySavedSelection(currentPaths, savedAllPaths, savedCheckedPaths) {
-  const savedAllSet = new Set(savedAllPaths);
-  const savedCheckedSet = new Set(savedCheckedPaths);
-  const result = new Set();
-  for (const path of currentPaths) {
-    if (!savedAllSet.has(path) || savedCheckedSet.has(path)) {
-      result.add(path);
+function reapplySavedSelection(currentPaths, savedAllPaths, savedCheckedPaths, options = {}) {
+  return matchSavedSelection(currentPaths, savedAllPaths, savedCheckedPaths, options).checkedPaths;
+}
+
+// ---------------------------------------------------------------------
+// Portable saved selections. The three ways of loading a folder name the
+// same file differently: "Choose folder" (webkitRelativePath) and a
+// dropped folder include the picked folder's own name as the first path
+// segment ("proj/src/a.txt"), while the remembered-folder (File System
+// Access) walk starts INSIDE the folder ("src/a.txt"). A selection is
+// therefore saved and matched by its selection key - the path with that
+// root folder name stripped - so it carries across all three methods.
+// ---------------------------------------------------------------------
+
+/**
+ * The single top-level folder every path sits under, or null if there
+ * isn't exactly one (loose files dropped, several items dropped, or a
+ * file at the top level). "Choose folder" and a dropped single folder
+ * always have one; the remembered-folder walk never includes it, so its
+ * caller passes null instead of calling this.
+ */
+function commonRootFolder(paths) {
+  let root = null;
+  for (const p of paths) {
+    const slash = p.indexOf("/");
+    if (slash <= 0) return null;
+    const first = p.slice(0, slash);
+    if (root === null) root = first;
+    else if (root !== first) return null;
+  }
+  return root;
+}
+
+/** `path` with the leading `rootName/` removed - the form a selection is saved and matched in. */
+function selectionKey(path, rootName) {
+  return rootName && path.startsWith(rootName + "/") ? path.slice(rootName.length + 1) : path;
+}
+
+/**
+ * reapplySavedSelection() plus match statistics. `options.rootName` is the
+ * CURRENT load's root folder name (see commonRootFolder()): current paths
+ * are compared by selectionKey(). `options.legacy` marks a record saved by
+ * an older version, before keys were normalized - its paths may or may
+ * not start with a root folder name, so each saved path is also tried
+ * with its first segment stripped, and each current path is also tried
+ * in full. An exact match always wins over a stripped one.
+ *
+ * Returns { checkedPaths: Set (of CURRENT paths), matchedCount (saved
+ * entries that matched a current file), savedCount }. Pure.
+ */
+function matchSavedSelection(currentPaths, savedAllPaths, savedCheckedPaths, options = {}) {
+  const rootName = options.rootName || null;
+  const legacy = !!options.legacy;
+  const savedChecked = new Set(savedCheckedPaths);
+  const lookup = new Map(); // candidate key -> saved path it came from
+  for (const p of savedAllPaths) lookup.set(p, p);
+  if (legacy) {
+    for (const p of savedAllPaths) {
+      const slash = p.indexOf("/");
+      const stripped = slash > 0 ? p.slice(slash + 1) : null;
+      if (stripped && !lookup.has(stripped)) lookup.set(stripped, p);
     }
   }
-  return result;
+  const checkedPaths = new Set();
+  const matchedSaved = new Set();
+  for (const path of currentPaths) {
+    let origin = lookup.get(selectionKey(path, rootName));
+    if (origin === undefined && legacy) origin = lookup.get(path);
+    if (origin === undefined) {
+      checkedPaths.add(path); // genuinely new - defaults to checked
+    } else {
+      matchedSaved.add(origin);
+      if (savedChecked.has(origin)) checkedPaths.add(path);
+    }
+  }
+  return { checkedPaths, matchedCount: matchedSaved.size, savedCount: new Set(savedAllPaths).size };
+}
+
+// ---------------------------------------------------------------------
+// Download modes. "selected" (Option A, the default) zips only the
+// selected files, sanitized - safe to share. "whole" (Option B) zips the
+// whole folder: selected files sanitized, every other file copied
+// UNCHANGED, plus a README-NOT-FULLY-SANITIZED.txt at the zip root naming
+// each unchanged file - NOT safe to share. Never persisted anywhere.
+// ---------------------------------------------------------------------
+const DOWNLOAD_MODE_SELECTED = "selected";
+const DOWNLOAD_MODE_WHOLE = "whole";
+const DEFAULT_DOWNLOAD_MODE = DOWNLOAD_MODE_SELECTED;
+const NOT_FULLY_SANITIZED_README = "README-NOT-FULLY-SANITIZED.txt";
+
+function isUnderSkipDir(path) {
+  return path.split("/").some((seg) => SKIP_DIRS.has(seg));
+}
+
+/** Zip file name for a download mode. */
+function zipFileNameForMode(mode) {
+  return mode === DOWNLOAD_MODE_WHOLE ? "PARTIALLY-sanitized-project.zip" : "sanitized-project.zip";
+}
+
+/** The README text placed at the root of a whole-folder (Option B) zip. */
+function buildNotFullySanitizedReadme(unchangedPaths) {
+  const n = unchangedPaths.length;
+  return [
+    "WARNING: THIS DOWNLOAD IS NOT FULLY SANITIZED. DO NOT SHARE IT.",
+    "",
+    "Only the files you selected were scanned and sanitized. The " + n + " file" + (n === 1 ? "" : "s"),
+    "listed below " + (n === 1 ? "was" : "were") + " copied unchanged and may contain real secrets",
+    "(passwords, API keys, tokens). This copy is for your own use only.",
+    "",
+    "Files copied unchanged (" + n + "):",
+    ...unchangedPaths.map((p) => "  " + p),
+    "",
+  ].join("\n");
+}
+
+/**
+ * Counts and lists behind the Option B warning. `readablePaths` are the
+ * folder's text files, `skippedPaths` its binary/oversized ones (SKIP_DIRS
+ * paths are ignored). Returns { sanitizedCount, unchangedCount,
+ * unchangedSkippedCount, unchangedPaths, riskyUnchangedPaths } - the
+ * risky list is the unselected files the scanner would normally check
+ * (config and code files - classifyFile() recognizes them).
+ */
+function describeWholeFolderOutput(readablePaths, skippedPaths, checkedPaths) {
+  const checked = checkedPaths || new Set();
+  const readable = readablePaths.filter((p) => !isUnderSkipDir(p));
+  const skipped = skippedPaths.filter((p) => !isUnderSkipDir(p));
+  const unchangedReadable = readable.filter((p) => !checked.has(p));
+  const unchangedSkipped = skipped.filter((p) => !checked.has(p));
+  return {
+    sanitizedCount: readable.length - unchangedReadable.length,
+    unchangedCount: unchangedReadable.length + unchangedSkipped.length,
+    unchangedSkippedCount: unchangedSkipped.length,
+    unchangedPaths: unchangedReadable.concat(unchangedSkipped).sort(),
+    riskyUnchangedPaths: unchangedReadable.filter((p) => classifyFile(p) !== null).sort(),
+  };
+}
+
+/** Why Generate is blocked right now, or null if it isn't. */
+function generateBlockReason(mode, confirmed, outputCount) {
+  if (!outputCount) return "empty-selection";
+  if (mode === DOWNLOAD_MODE_WHOLE && !confirmed) return "needs-confirmation";
+  return null;
+}
+
+/**
+ * Exactly what goes into the generated zip. Pure; entries are passed
+ * through as-is (skipped and unchanged files stay byte-identical).
+ *
+ *  - mode "selected" (default): the scanned (sanitized) files plus the
+ *    binary/oversized files that skipped scanning, each kept ONLY if its
+ *    path is in `checkedPaths`.
+ *  - mode "whole": the same, plus every UNSELECTED file copied unchanged -
+ *    `originalFiles` (the folder's readable files as read: {path,
+ *    content, file?}; `file`, the original File, is preferred so the copy
+ *    is byte-identical) and unselected `skippedFiles` - plus a
+ *    README-NOT-FULLY-SANITIZED.txt entry (readme: true) listing them.
+ *
+ * Both modes: a skipped file without content (its File couldn't be read)
+ * is left out; paths under SKIP_DIRS never appear; the first entry for a
+ * path wins; and a missing or empty `checkedPaths` yields [] - never a
+ * full copy of the folder.
+ */
+function buildOutputFileList(sanitizedFiles, skippedFiles, checkedPaths, mode = DEFAULT_DOWNLOAD_MODE, originalFiles = []) {
+  if (!checkedPaths || checkedPaths.size === 0) return [];
+  const out = [];
+  const seen = new Set();
+  const add = (entry) => {
+    if (seen.has(entry.path) || isUnderSkipDir(entry.path)) return false;
+    seen.add(entry.path);
+    out.push(entry);
+    return true;
+  };
+  for (const f of sanitizedFiles || []) {
+    if (checkedPaths.has(f.path)) add(f);
+  }
+  for (const f of skippedFiles || []) {
+    if (checkedPaths.has(f.path) && f.content != null) add(f);
+  }
+  if (mode !== DOWNLOAD_MODE_WHOLE) return out;
+
+  const unchangedPaths = [];
+  for (const f of originalFiles || []) {
+    if (checkedPaths.has(f.path)) continue;
+    const content = f.file != null ? f.file : f.content;
+    if (content != null && add({ path: f.path, content, unchanged: true })) unchangedPaths.push(f.path);
+  }
+  for (const f of skippedFiles || []) {
+    if (checkedPaths.has(f.path) || f.content == null) continue;
+    if (add({ ...f, unchanged: true })) unchangedPaths.push(f.path);
+  }
+  unchangedPaths.sort();
+  out.push({ path: NOT_FULLY_SANITIZED_README, content: buildNotFullySanitizedReadme(unchangedPaths), readme: true });
+  return out;
 }
 
 // ---------------------------------------------------------------------
@@ -1424,7 +1858,9 @@ async function collectFilesFromDirectoryHandle(dirHandle, options = {}) {
             continue;
           }
           const content = await file.text();
-          files.push({ path: entryPath, content });
+          // options.keepFile: also keep the original File, so a caller can
+          // copy it byte-identically (whole-folder download mode).
+          files.push(options.keepFile ? { path: entryPath, content, file } : { path: entryPath, content });
         } catch (e) {
           skipped.push({ path: entryPath, reason: "binary" });
         }
@@ -1628,7 +2064,12 @@ if (typeof module !== "undefined") {
     SKIP_DIRS,
     buildFileTree, indexFileTree, collectFilePaths,
     getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
-    reapplySavedSelection,
+    reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
+    COMPARISON_CODE_PATTERNS, COMPARISON_KEYWORDS, redactComparisonLiterals, comparisonNameOk,
+    COMMENTED_SECRET_KEY_SOURCES, isCommentedSampleValue, isOwnRedactionToken,
+    buildOutputFileList, buildNotFullySanitizedReadme, describeWholeFolderOutput,
+    generateBlockReason, zipFileNameForMode,
+    DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE, DEFAULT_DOWNLOAD_MODE, NOT_FULLY_SANITIZED_README,
     getBaseRuleSnapshot,
   };
 }

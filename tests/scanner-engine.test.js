@@ -23,7 +23,12 @@ const {
   collectFilesFromDirectoryHandle,
   SKIP_DIRS, buildFileTree, indexFileTree, collectFilePaths,
   getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
-  reapplySavedSelection,
+  reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
+  COMPARISON_CODE_PATTERNS, COMPARISON_KEYWORDS,
+  COMMENTED_SECRET_KEY_SOURCES, isCommentedSampleValue,
+  buildOutputFileList, buildNotFullySanitizedReadme, describeWholeFolderOutput,
+  generateBlockReason, zipFileNameForMode,
+  DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE, DEFAULT_DOWNLOAD_MODE, NOT_FULLY_SANITIZED_README,
 } = require(path.join(__dirname, "..", "scanner-engine.js"));
 const { buildFakeDirectory } = require(path.join(__dirname, "fake-fs-access.js"));
 
@@ -2021,6 +2026,586 @@ await test("PEM encryption header lines (Proc-Type:, DEK-Info:) are treated as k
   const written = sanitizedFiles[0].content;
   assert.ok(!written.includes("MIIEpQIBAAKCAQEA"));
   assert.strictEqual(written.split("\n").length, encrypted.split(/\r?\n/).length);
+});
+
+// -----------------------------------------------------------------------
+// Zip contents follow the selection - buildOutputFileList()
+// -----------------------------------------------------------------------
+
+function outputFixture() {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
+  const bigBytes = Buffer.alloc(2 * 1024 * 1024 + 100, 0x78);
+  const scanned = scanFiles([
+    { path: "proj/module-a/src/main/resources/application.properties", content: "spring.datasource.password=SuperSecret123!\n" },
+    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_---------FAKEFAKEFAKE1234567890abcd"; }\n' },
+    { path: "proj/module-a/src/main/resources/config.yml", content: "server:\n  port: 8080\n" },
+  ]);
+  const skipped = [
+    { path: "proj/module-a/logo.png", content: pngBytes, binary: true, rawFile: true, unscannedReason: "binary" },
+    { path: "proj/module-a/big.log", content: bigBytes, binary: true, rawFile: true, unscannedReason: "oversize" },
+  ];
+  const allPaths = scanned.sanitizedFiles.map((f) => f.path).concat(skipped.map((f) => f.path));
+  return { scanned, skipped, allPaths, pngBytes, bigBytes };
+}
+
+await test("buildOutputFileList: selecting only one file gives exactly one zip entry, sanitized", () => {
+  const { scanned, skipped } = outputFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(["proj/module-a/src/main/resources/application.properties"]));
+  assert.deepStrictEqual(out.map((f) => f.path), ["proj/module-a/src/main/resources/application.properties"]);
+  assert.ok(!out[0].content.includes("SuperSecret123!"));
+});
+
+await test("buildOutputFileList: selecting everything keeps every file, skipped binary/oversized ones byte-identical", () => {
+  const { scanned, skipped, allPaths, pngBytes, bigBytes } = outputFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(allPaths));
+  assert.deepStrictEqual(out.map((f) => f.path).sort(), allPaths.slice().sort());
+  const png = out.find((f) => f.path.endsWith("logo.png"));
+  const big = out.find((f) => f.path.endsWith("big.log"));
+  assert.ok(Buffer.compare(png.content, pngBytes) === 0);
+  assert.ok(Buffer.compare(big.content, bigBytes) === 0);
+  assert.strictEqual(png, skipped[0]); // passed through untouched, not copied/re-encoded
+});
+
+await test("buildOutputFileList: a folder selection includes only files under that folder", () => {
+  const { scanned, skipped, allPaths } = outputFixture();
+  const index = indexFileTree(buildFileTree(allPaths));
+  const folder = index.get("proj/module-a/src/main/resources");
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(collectFilePaths(folder)));
+  assert.deepStrictEqual(out.map((f) => f.path).sort(), [
+    "proj/module-a/src/main/resources/application.properties",
+    "proj/module-a/src/main/resources/config.yml",
+  ]);
+});
+
+await test("buildOutputFileList: unselected binary/oversized files are never carried into the zip", () => {
+  const { scanned, skipped } = outputFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(["proj/module-a/src/main/java/App.java", "proj/module-a/logo.png"]));
+  assert.deepStrictEqual(out.map((f) => f.path).sort(), ["proj/module-a/logo.png", "proj/module-a/src/main/java/App.java"]);
+});
+
+await test("buildOutputFileList: an empty (or missing) selection gives an empty list, never the full folder", () => {
+  const { scanned, skipped } = outputFixture();
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, new Set()), []);
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, null), []);
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, undefined), []);
+});
+
+await test("buildOutputFileList: a selected skipped file whose content couldn't be read is left out", () => {
+  const out = buildOutputFileList([], [{ path: "x.png", reason: "binary" }], new Set(["x.png"]));
+  assert.deepStrictEqual(out, []);
+});
+
+// -----------------------------------------------------------------------
+// Portable saved selections - commonRootFolder/selectionKey/matchSavedSelection
+// -----------------------------------------------------------------------
+
+const WITH_ROOT = [ // "Choose folder" / drag-and-drop naming
+  "proj/module-a/big.log", "proj/module-a/logo.png", "proj/module-a/src/main/java/App.java",
+  "proj/module-a/src/main/resources/application.properties", "proj/module-a/src/main/resources/config.yml",
+];
+const NO_ROOT = WITH_ROOT.map((p) => p.slice("proj/".length)); // remembered-folder naming
+
+await test("commonRootFolder: the shared first segment, or null when there isn't exactly one", () => {
+  assert.strictEqual(commonRootFolder(WITH_ROOT), "proj");
+  assert.strictEqual(commonRootFolder(["a/x.txt", "b/y.txt"]), null);
+  assert.strictEqual(commonRootFolder(["a/x.txt", "top.txt"]), null);
+  assert.strictEqual(commonRootFolder(["loose.txt"]), null);
+});
+
+await test("selectionKey: strips the given root folder name, and only that", () => {
+  assert.strictEqual(selectionKey("proj/src/a.txt", "proj"), "src/a.txt");
+  assert.strictEqual(selectionKey("src/a.txt", null), "src/a.txt");
+  assert.strictEqual(selectionKey("project2/a.txt", "proj"), "project2/a.txt");
+});
+
+await test("cross-method: select one file via Choose folder, reload via remembered folder, Use last selection -> 1 of 5, not 5 of 5", () => {
+  const root = commonRootFolder(WITH_ROOT);
+  const checked = ["proj/module-a/src/main/resources/application.properties"];
+  const savedAll = WITH_ROOT.map((p) => selectionKey(p, root));
+  const savedChecked = checked.map((p) => selectionKey(p, root));
+  const match = matchSavedSelection(NO_ROOT, savedAll, savedChecked, { rootName: null });
+  assert.deepStrictEqual([...match.checkedPaths], ["module-a/src/main/resources/application.properties"]);
+  assert.strictEqual(match.matchedCount, 5);
+  assert.strictEqual(match.savedCount, 5);
+});
+
+await test("cross-method: select one file via remembered folder, reload via Choose folder/drag-and-drop -> 1 of 5", () => {
+  const match = matchSavedSelection(WITH_ROOT, NO_ROOT, ["module-a/src/main/resources/application.properties"], { rootName: "proj" });
+  assert.deepStrictEqual([...match.checkedPaths], ["proj/module-a/src/main/resources/application.properties"]);
+  assert.strictEqual(match.matchedCount, 5);
+});
+
+await test("legacy record saved WITH the root name still matches files loaded without it (and with it)", () => {
+  const legacyChecked = ["proj/module-a/src/main/resources/application.properties"];
+  const viaHandle = matchSavedSelection(NO_ROOT, WITH_ROOT, legacyChecked, { rootName: null, legacy: true });
+  assert.deepStrictEqual([...viaHandle.checkedPaths], ["module-a/src/main/resources/application.properties"]);
+  assert.strictEqual(viaHandle.matchedCount, 5);
+  const viaInput = matchSavedSelection(WITH_ROOT, WITH_ROOT, legacyChecked, { rootName: "proj", legacy: true });
+  assert.deepStrictEqual([...viaInput.checkedPaths], legacyChecked);
+});
+
+await test("legacy record saved WITHOUT a root name (remembered folder) matches files loaded with it", () => {
+  const match = matchSavedSelection(WITH_ROOT, NO_ROOT, ["module-a/logo.png"], { rootName: "proj", legacy: true });
+  assert.deepStrictEqual([...match.checkedPaths], ["proj/module-a/logo.png"]);
+  assert.strictEqual(match.matchedCount, 5);
+});
+
+await test("matchSavedSelection: nothing matching reports matchedCount 0 (caller skips the prompt)", () => {
+  const match = matchSavedSelection(WITH_ROOT, ["other/a.txt", "other/b.txt"], ["other/a.txt"], { rootName: "proj" });
+  assert.strictEqual(match.matchedCount, 0);
+  assert.strictEqual(match.savedCount, 2);
+  assert.strictEqual(match.checkedPaths.size, 5);
+});
+
+await test("matchSavedSelection: partial match reports X of Y saved items matched", () => {
+  const saved = ["module-a/logo.png", "module-a/big.log", "module-a/gone.txt"];
+  const match = matchSavedSelection(WITH_ROOT, saved, ["module-a/logo.png"], { rootName: "proj" });
+  assert.strictEqual(match.matchedCount, 2);
+  assert.strictEqual(match.savedCount, 3);
+  // matched+checked kept, matched+unchecked dropped, new files default checked
+  assert.deepStrictEqual([...match.checkedPaths].sort(), WITH_ROOT.filter((p) => !p.endsWith("big.log")).sort());
+});
+
+// -----------------------------------------------------------------------
+// Download modes - Option A (selected only) vs Option B (whole folder)
+// -----------------------------------------------------------------------
+
+function modeFixture() {
+  const props = "proj/module-a/src/main/resources/application.properties";
+  const originals = [
+    { path: props, content: "spring.datasource.password=SuperSecret123!\n" },
+    { path: "proj/module-a/src/main/java/App.java", content: 'class App { String password = "JavaSecret456!"; }\n' },
+    { path: "proj/module-a/src/main/resources/config.yml", content: "server:\r\n  port: 8080\r\n" },
+    { path: "proj/node_modules/lib/index.js", content: 'const password = "nm";\n' },
+  ];
+  const skipped = [
+    { path: "proj/module-a/logo.png", content: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]), binary: true, rawFile: true, unscannedReason: "binary" },
+    { path: "proj/module-a/big.log", content: Buffer.alloc(2 * 1024 * 1024 + 100, 0x78), binary: true, rawFile: true, unscannedReason: "oversize" },
+    { path: "proj/node_modules/lib/pic.png", content: Buffer.from([1, 2, 3]), binary: true, rawFile: true, unscannedReason: "binary" },
+  ];
+  const checked = new Set([props]);
+  const scanned = scanFiles(originals.filter((f) => checked.has(f.path)));
+  return { props, originals, skipped, checked, scanned };
+}
+
+await test("download modes: the default is Option A (selected files only), and omitting the mode means A", () => {
+  assert.strictEqual(DEFAULT_DOWNLOAD_MODE, DOWNLOAD_MODE_SELECTED);
+  const { scanned, skipped, checked, originals } = modeFixture();
+  const implicit = buildOutputFileList(scanned.sanitizedFiles, skipped, checked);
+  const explicit = buildOutputFileList(scanned.sanitizedFiles, skipped, checked, DEFAULT_DOWNLOAD_MODE, originals);
+  assert.deepStrictEqual(implicit.map((f) => f.path), explicit.map((f) => f.path));
+});
+
+await test("mode A: one selected file gives exactly one entry, sanitized, and no README", () => {
+  const { props, scanned, skipped, checked, originals } = modeFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, checked, DOWNLOAD_MODE_SELECTED, originals);
+  assert.deepStrictEqual(out.map((f) => f.path), [props]);
+  assert.ok(!out[0].content.includes("SuperSecret123!"));
+  assert.ok(!out.some((f) => f.path === NOT_FULLY_SANITIZED_README));
+});
+
+await test("mode B: one selected file gives every non-SKIP_DIRS file - selected sanitized, the rest byte-identical - plus the README", () => {
+  const { props, scanned, skipped, checked, originals } = modeFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, checked, DOWNLOAD_MODE_WHOLE, originals);
+  const unchanged = [
+    "proj/module-a/big.log", "proj/module-a/logo.png",
+    "proj/module-a/src/main/java/App.java", "proj/module-a/src/main/resources/config.yml",
+  ];
+  assert.deepStrictEqual(out.map((f) => f.path).sort(), [NOT_FULLY_SANITIZED_README, props, ...unchanged].sort());
+  assert.ok(!out.find((f) => f.path === props).content.includes("SuperSecret123!"));
+  for (const p of unchanged) {
+    const input = originals.find((f) => f.path === p) || skipped.find((f) => f.path === p);
+    const entry = out.find((f) => f.path === p);
+    assert.strictEqual(entry.content, input.content, p + " must be passed through untouched");
+    assert.strictEqual(entry.unchanged, true);
+  }
+  assert.ok(out.find((f) => f.path.endsWith("App.java")).content.includes("JavaSecret456!"));
+  const readme = out.find((f) => f.path === NOT_FULLY_SANITIZED_README).content;
+  assert.ok(readme.includes("DO NOT SHARE"));
+  const listed = readme.split("\n").filter((l) => l.startsWith("  ")).map((l) => l.trim());
+  assert.deepStrictEqual(listed, unchanged.slice().sort());
+});
+
+await test("mode B: the original File (when kept) is preferred over the decoded text, for a byte-identical copy", () => {
+  const fileObj = { fake: "File" };
+  const out = buildOutputFileList([], [], new Set(["a.txt"]), DOWNLOAD_MODE_WHOLE,
+    [{ path: "a.txt", content: "sel" }, { path: "b.txt", content: "decoded", file: fileObj }]);
+  assert.strictEqual(out.find((f) => f.path === "b.txt").content, fileObj);
+});
+
+await test("download modes: SKIP_DIRS paths are excluded in BOTH modes, even if handed in", () => {
+  const { skipped, checked, originals } = modeFixture();
+  const sanitized = [{ path: "proj/node_modules/lib/index.js", content: "x" }, { path: "proj/.git/config", content: "x" }];
+  const all = new Set([...checked, "proj/node_modules/lib/index.js", "proj/.git/config", "proj/node_modules/lib/pic.png"]);
+  for (const mode of [DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE]) {
+    const out = buildOutputFileList(sanitized, skipped, all, mode, originals);
+    assert.ok(!out.some((f) => isUnderSkip(f.path)), mode + ": " + out.map((f) => f.path).join(", "));
+  }
+  function isUnderSkip(p) { return p.split("/").some((seg) => SKIP_DIRS.has(seg)); }
+});
+
+await test("download modes: an empty selection never produces a zip - not in A, and not a full unsanitized copy in B", () => {
+  const { scanned, skipped, originals } = modeFixture();
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(), DOWNLOAD_MODE_SELECTED, originals), []);
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(), DOWNLOAD_MODE_WHOLE, originals), []);
+});
+
+await test("generateBlockReason: mode B is blocked until confirmed; A never needs confirmation; empty selection always blocked", () => {
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_WHOLE, false, 1), "needs-confirmation");
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_WHOLE, true, 1), null);
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_SELECTED, false, 1), null);
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_SELECTED, false, 0), "empty-selection");
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_WHOLE, true, 0), "empty-selection");
+});
+
+await test("zipFileNameForMode: PARTIALLY-sanitized-project.zip for B, sanitized-project.zip for A", () => {
+  assert.strictEqual(zipFileNameForMode(DOWNLOAD_MODE_WHOLE), "PARTIALLY-sanitized-project.zip");
+  assert.strictEqual(zipFileNameForMode(DOWNLOAD_MODE_SELECTED), "sanitized-project.zip");
+});
+
+await test("describeWholeFolderOutput: counts and the risky (config/code) unselected list", () => {
+  const { originals, skipped, checked } = modeFixture();
+  const info = describeWholeFolderOutput(originals.map((f) => f.path), skipped.map((f) => f.path), checked);
+  assert.strictEqual(info.sanitizedCount, 1);
+  assert.strictEqual(info.unchangedCount, 4);
+  assert.strictEqual(info.unchangedSkippedCount, 2);
+  assert.deepStrictEqual(info.riskyUnchangedPaths, ["proj/module-a/src/main/java/App.java", "proj/module-a/src/main/resources/config.yml"]);
+});
+
+await test("buildNotFullySanitizedReadme: states the warning and lists every unchanged file", () => {
+  const text = buildNotFullySanitizedReadme(["a.env", "b/c.yml"]);
+  assert.ok(text.includes("NOT FULLY SANITIZED"));
+  assert.ok(text.includes("may contain real secrets"));
+  assert.ok(text.includes("\n  a.env\n  b/c.yml\n"));
+});
+
+await test("collectFilesFromDirectoryHandle({ keepFile: true }) keeps the original File alongside the text", async () => {
+  const dir = buildFakeDirectory({ "a.txt": "hello" });
+  const { files } = await collectFilesFromDirectoryHandle(dir, { keepFile: true });
+  assert.strictEqual(files[0].content, "hello");
+  assert.ok(files[0].file && typeof files[0].file.text === "function");
+});
+
+// -----------------------------------------------------------------------
+// Hardcoded comparisons (website-only COMPARISON_CODE_PATTERNS)
+// -----------------------------------------------------------------------
+
+function cmpScan(path, line, options) {
+  const r = scanFiles([{ path, content: line }], options);
+  return { out: r.sanitizedFiles[0].content, entries: r.reportEntries.filter((e) => e.rule === "code_comparison_pattern"), all: r.reportEntries };
+}
+
+const CMP_MUST_MASK = [
+  // [file, line, fake secret] - one per form and language
+  ["A.java", 'if (password == "FakeJava-Pass1") {}', "FakeJava-Pass1"],
+  ["A.java", 'if (dbPassword != "FakeJava-Pass2") {}', "FakeJava-Pass2"],
+  ["A.java", 'if (password.equals("FakeJava-Pass3")) {}', "FakeJava-Pass3"],
+  ["A.java", 'if (pwd.equalsIgnoreCase("FakeJava-Pass4")) {}', "FakeJava-Pass4"],
+  ["A.java", 'if ("FakeJava-Pass5".equals(this.password)) {}', "FakeJava-Pass5"],
+  ["a.py", 'if password == "FakePy-Pass1":', "FakePy-Pass1"],
+  ["a.py", "if token != 'FakePy-Token2':", "FakePy-Token2"],
+  ["a.py", "if sent['password'] == 'NotARealPass-1':", "NotARealPass-1"],
+  ["a.ts", 'if (password === "FakeJs-Pass1") {}', "FakeJs-Pass1"],
+  ["a.ts", "if (apiToken !== 'FakeJs-Token2') {}", "FakeJs-Token2"],
+  ["a.js", "if (secret == `FakeJs-Secret3`) {}", "FakeJs-Secret3"],
+  ["a.js", 'if (config["password"] === "FakeJs-Pass4") {}', "FakeJs-Pass4"],
+  ["a.go", 'if token != "FakeGo-Token1" {}', "FakeGo-Token1"],
+  ["a.go", "if secret == `FakeGo-Secret2` {}", "FakeGo-Secret2"],
+  ["a.go", 'if m["token"] == "FakeGo-Token3" {}', "FakeGo-Token3"],
+  ["A.cs", 'if (password == "FakeCs-Pass1") {}', "FakeCs-Pass1"],
+  ["A.cs", 'if (password.Equals("FakeCs-Pass2")) {}', "FakeCs-Pass2"],
+  ["A.cs", 'if ("FakeCs-Key3".Equals(apiKey)) {}', "FakeCs-Key3"],
+  ["A.cs", 'if (settings["password"] != "FakeCs-Pass4") {}', "FakeCs-Pass4"],
+  ["a.dart", "if (password == 'FakeDart-Pass1') {}", "FakeDart-Pass1"],
+  ["a.dart", "if (sent['password'] == 'FakeDart-Pass2') {}", "FakeDart-Pass2"],
+  ["a.dart", "if (token != r'FakeDart-Token3') {}", "FakeDart-Token3"],
+];
+for (const [file, line, secret] of CMP_MUST_MASK) {
+  await test(`comparison: masked - ${file}: ${line}`, () => {
+    const { out, entries } = cmpScan(file, line);
+    assert.strictEqual(entries.length, 1, JSON.stringify(entries));
+    assert.strictEqual(entries[0].before, secret);
+    assert.strictEqual(entries[0].key, "code_literal");
+    assert.ok(!out.includes(secret));
+    assert.strictEqual(out, line.replace(secret, MASK));
+  });
+}
+
+const CMP_NAMES_MATCH = ["userPassword", "db_password", "apiToken", "clientSecret", "secretKey", "apiKey", "api_key", "clientSecretKey", "passwd", "credential", "DB_PASSWORD"];
+for (const name of CMP_NAMES_MATCH) {
+  await test(`comparison: name ending in a strong keyword (or keyword + Key) matches - ${name}`, () => {
+    assert.strictEqual(cmpScan("a.ts", `if (${name} === "Fake-Value-123") {}`).entries.length, 1);
+  });
+}
+for (const line of ["if (sent['password'] == 'Fake-Value-123') {}", 'if (config["password"] == "Fake-Value-123") {}']) {
+  await test(`comparison: index form matches - ${line}`, () => {
+    assert.strictEqual(cmpScan("a.dart", line).entries.length, 1);
+  });
+}
+
+const CMP_MUST_NOT_MATCH = [
+  ["a.py", "if status == 'active':"],
+  ["a.ts", "if (e.key === 'Enter') {}"],
+  ["a.py", "if password == '':"],
+  ["a.ts", 'if (password === "") {}'],
+  ["a.ts", "if (type == 'password') {}"],
+  ["a.ts", "if (passwordHash == 'Fake-Value-123') {}"],
+  ["a.ts", "if (passwordField == 'Fake-Value-123') {}"],
+  ["a.ts", "if (tokenType == 'Bearer') {}"],
+  ["a.py", "if token_type == 'Bearer':"],
+  ["a.ts", "if (tokenStatus === 'expired') {}"],
+  ["a.ts", "if (secretary == 'Fake-Value-123') {}"],
+  ["a.ts", "if (key == 'Fake-Value-123') {}"],
+  ["a.ts", "if (keyName === 'Fake-Value-123') {}"],
+  ["a.ts", "if (authHeader === 'Fake-Value-123') {}"],
+  ["a.ts", 'if (typeof resetToken !== "string") {}'],
+  ["a.ts", "if (token === `${other}`) {}"],
+  ["a.dart", "if (token == '$password') {}"],
+  ["a.dart", "if (token == '${a.b}') {}"],
+  ["a.py", "if password == other_password:"],
+  ["A.java", "if (password == null) {}"],
+  ["A.java", 'if (grantType.equals("password")) {}'],
+  ["a.py", "if sent['password_hash'] == 'Fake-Value-123':"],
+  ["a.py", "if password == 'changeme':"], // placeholder allowlist
+];
+for (const [file, line] of CMP_MUST_NOT_MATCH) {
+  await test(`comparison: NOT matched - ${file}: ${line}`, () => {
+    const { out, entries } = cmpScan(file, line);
+    assert.deepStrictEqual(entries, []);
+    assert.strictEqual(out, line);
+  });
+}
+
+await test("comparison: every comparison on a line is masked, not just the first", () => {
+  const { out, entries } = cmpScan("a.ts", 'if (password === "Fake-One-111" || password === "Fake-Two-222") {}');
+  assert.deepStrictEqual(entries.map((e) => e.before), ["Fake-One-111", "Fake-Two-222"]);
+  assert.strictEqual(out, `if (password === "${MASK}" || password === "${MASK}") {}`);
+});
+
+await test("comparison: placeholder mode gives typed, stable placeholders", () => {
+  const content = [
+    'if (password == "Fake-Pass-111") {}',
+    'if (adminPassword == "Fake-Pass-111") {}',
+    'if (apiToken == "Fake-Token-222") {}',
+  ].join("\n");
+  const r = scanFiles([{ path: "a.ts", content }], { placeholderMode: true });
+  const lines = r.sanitizedFiles[0].content.split("\n");
+  assert.strictEqual(lines[0], 'if (password == "<PASSWORD_1>") {}');
+  assert.strictEqual(lines[1], 'if (adminPassword == "<PASSWORD_1>") {}');
+  assert.strictEqual(lines[2], 'if (apiToken == "<ACCESS_TOKEN_1>") {}');
+});
+
+await test("comparison: an ignored comparison finding is suppressed and its value restored", async () => {
+  const line = 'if (password == "Fake-Pass-333") {}';
+  const scan = scanFiles([{ path: "a.ts", content: line }]);
+  const ignoreMap = { [ignoreKeyFor("a.ts", "code_literal", "code_comparison_pattern")]: await hashValue("Fake-Pass-333") };
+  const result = await applyIgnores(scan, ignoreMap);
+  assert.strictEqual(result.reportEntries.length, 0);
+  assert.strictEqual(result.sanitizedFiles[0].content, line);
+  const reapplied = reapplyRedaction(result.sanitizedFiles, result.restoredEntries[0]);
+  assert.strictEqual(reapplied[0].content, `if (password == "${MASK}") {}`);
+});
+
+await test("comparison: the sanitized file goes into the zip list masked", () => {
+  const scan = scanFiles([{ path: "a.ts", content: 'if (password === "Fake-Pass-444") {}' }]);
+  const out = buildOutputFileList(scan.sanitizedFiles, [], new Set(["a.ts"]));
+  assert.ok(!out[0].content.includes("Fake-Pass-444"));
+});
+
+await test("comparison patterns are NOT stored in rules-data.js (replacing it can't delete them)", () => {
+  const rules = require(path.join(__dirname, "..", "rules-data.js"));
+  const ruleSources = JSON.stringify(rules);
+  for (const sources of Object.values(COMPARISON_CODE_PATTERNS)) {
+    for (const src of sources) assert.ok(!ruleSources.includes(JSON.stringify(src).slice(1, -1)), src);
+  }
+  for (const sources of Object.values(rules.code_patterns)) {
+    for (const src of sources) assert.ok(!/==|equals/i.test(src), src);
+  }
+  assert.ok(Object.keys(COMPARISON_CODE_PATTERNS).length === 6);
+});
+
+await test("comparison keywords are the strong ones only - never bare key or auth", () => {
+  assert.deepStrictEqual(COMPARISON_KEYWORDS, ["password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "credential"]);
+  for (const sources of Object.values(COMPARISON_CODE_PATTERNS)) {
+    for (const src of sources) assert.ok(!/\|(?:key|auth)[|)]/.test(src), src);
+  }
+});
+
+// -----------------------------------------------------------------------
+// Commented-out config credentials (narrower rule for commented lines)
+// -----------------------------------------------------------------------
+
+function cfgScan(path, content, options) {
+  const r = scanFiles([{ path, content }], options);
+  return { out: r.sanitizedFiles[0].content, entries: r.reportEntries, r };
+}
+
+const COMMENTED_MUST_MASK = [
+  [".env", "# DB_PASSWORD=NotARealPass-1", "# DB_PASSWORD=***REDACTED***"],
+  ["application.properties", "# spring.datasource.password=NotARealPass-1", "# spring.datasource.password=***REDACTED***"],
+  ["application.properties", "! db.password=NotARealPass-1", "! db.password=***REDACTED***"],
+  ["config.yml", "# password: NotARealPass-1", "# password: ***REDACTED***"],
+  ["config.yml", "  #   client-secret: 9f8e7d6c5b4a3f2e1d0c", "  #   client-secret: ***REDACTED***"],
+  ["settings.ini", "; password = NotARealPass-1", "; password = ***REDACTED***"],
+  ["app.conf", "# secret_key = NotARealPass-1", "# secret_key = ***REDACTED***"],
+  ["app.conf", "// api_key = NotARealKey-1", "// api_key = ***REDACTED***"],
+  ["web.xml", "<!-- <password>NotARealPass-1</password> -->", "<!-- <password>***REDACTED***</password> -->"],
+  ["web.config", '<!-- <add key="password" value="NotARealPass-1" /> -->', '<!-- <add key="password" value="***REDACTED***" /> -->'],
+  ["values.yaml", '  # DB_PASSWORD: "Helm-Db-Pass-9"', '  # DB_PASSWORD: "***REDACTED***"'],
+  [".env", "# password=hunter2", "# password=***REDACTED***"],
+  [".env", "#OPENAI_API_KEY=sk-proj-FAKE4f7Hq2Lm9Zx1Vb8Nc3Kd", "#OPENAI_API_KEY=***REDACTED***"],
+];
+for (const [file, line, expected] of COMMENTED_MUST_MASK) {
+  await test(`commented config: masked in place - ${file}: ${line}`, () => {
+    const { out, entries } = cfgScan(file, line);
+    assert.strictEqual(out, expected);
+    assert.strictEqual(entries.length, 1);
+    assert.strictEqual(entries[0].rule, "key_name_match");
+  });
+}
+
+// Reproduced cases that were already masked before (code comments) - kept masked.
+const COMMENTED_CODE_STILL_MASKED = [
+  ["App.java", '// String password = "NotARealPass-1";'],
+  ["app.js", '// const password = "NotARealPass-1";'],
+  ["main.go", '// password := "NotARealPass-1"'],
+  ["App.cs", '// string password = "NotARealPass-1";'],
+  ["main.dart", "// final password = 'NotARealPass-1';"],
+  ["app.py", '# password = "NotARealPass-1"'],
+  ["app.js", '/* const apiKey = "NotARealKey-1"; */'],
+  ["app.js", '/*\n  const apiKey = "NotARealKey-2";\n*/'],
+  ["app.py", 'host = "x"  # old password = "NotARealPass-1"'],
+];
+for (const [file, content] of COMMENTED_CODE_STILL_MASKED) {
+  await test(`commented code: still masked - ${file}: ${JSON.stringify(content)}`, () => {
+    const { out } = cfgScan(file, content);
+    assert.ok(!/NotAReal(Pass|Key)-\d/.test(out), out);
+    assert.strictEqual(out.split("\n").length, content.split("\n").length);
+  });
+}
+
+const COMMENTED_DO_NOT_MASK = [
+  [".env", "# Database settings"],
+  [".env", "# TODO: change the password"],
+  [".env", "# the password is hunter2"],
+  [".env", "# old password: NotARealPass-1"],
+  [".env", "# password"],
+  [".env", "# password="],
+  [".env", "# password = changeme"],
+  [".env", "# DB_PASSWORD=your_password_here"],
+  [".env", "# password=dev"],
+  [".env", "# NEXTAUTH_SECRET=generate-with-openssl-rand"],
+  ["alembic.ini", "; password = %(DB_PASSWORD)s"],
+  [".env", "# password=admin"],
+  [".env", "# POSTGRES_PASSWORD=postgres"],
+  [".env", "# JWT_SECRET=please-change-this-secret"],
+  [".env", "# token=put-your-token-here"],
+  [".env", "# password=replace_me"],
+  [".env", "# api_key=sk_test_---xxx"],
+  [".env", "# password=********"],
+  [".env", "# password=<set-me>"],
+  [".env", "# password=${DB_PASSWORD}"],
+  ["config.yml", "# secret: {{ vault.secret }}"],
+  ["settings.ini", "; token = %WAREHOUSE_TOKEN%"],
+  [".env", "# password=[REDACTED]"],
+  [".env", "# password=***REDACTED***"],
+  [".env", "# password=<PASSWORD_1>"],
+  [".env", "# password: correct horse battery staple"],
+  [".env", "# db.host=prod-db-01.internal"],
+  ["settings.ini", "! password=NotARealPass-1"], // "!" is a comment only in .properties
+  ["deploy.rb", "# password = NotARealPass-1"], // unrecognized type: strong shapes only
+];
+for (const [file, line] of COMMENTED_DO_NOT_MASK) {
+  await test(`commented config: NOT masked - ${file}: ${line}`, () => {
+    const { out, entries } = cfgScan(file, line);
+    assert.strictEqual(out, line);
+    assert.deepStrictEqual(entries, []);
+  });
+}
+
+await test("commented config: strong value shapes are still caught whatever the key name", () => {
+  assert.strictEqual(cfgScan(".env", "# BUILD_ID=AKIAABCDEFGHIJKLMNOP").out, "# BUILD_ID=***REDACTED***");
+  assert.ok(!cfgScan(".env", "# DATABASE_URL=postgres://app:Pg-Pass-42@db/app").out.includes("Pg-Pass-42"));
+});
+
+await test("commented config: sample/non-secret keys fall back to the value-shape checks every comment line already had", () => {
+  // Skipped by the key rule (EXAMPLE / an endpoint name), but still seen by
+  // the pre-existing value patterns - exactly as before this rule existed.
+  for (const line of ["# AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "# endpoint=https://api.internal/v2"]) {
+    const { entries } = cfgScan(".env", line);
+    assert.ok(entries.length >= 1 && entries.every((e) => e.rule !== "key_name_match"), JSON.stringify(entries));
+  }
+});
+
+await test("uncommented config keeps 'key-name match always masks': password=admin and password=postgres are masked", () => {
+  assert.strictEqual(cfgScan(".env", "password=admin").out, "password=***REDACTED***");
+  assert.strictEqual(cfgScan(".env", "POSTGRES_PASSWORD=postgres").out, "POSTGRES_PASSWORD=***REDACTED***");
+  assert.strictEqual(cfgScan(".env", "password=dev").out, "password=***REDACTED***");
+});
+
+await test("commented config: marker, spacing, quotes and line count are preserved", () => {
+  const content = "# header\n  ;   password =  \"Real-Pass-22\"\nhost=db\n#password: 'Real-Pass-33'\n";
+  const { out } = cfgScan("settings.ini", content);
+  assert.strictEqual(out, "# header\n  ;   password =  \"***REDACTED***\"\nhost=***REDACTED***\n#password: '***REDACTED***'\n");
+  assert.strictEqual(out.split("\n").length, content.split("\n").length);
+});
+
+await test("commented config: placeholder mode shares tokens with uncommented lines", () => {
+  const { out } = cfgScan(".env", "DB_PASSWORD=Real-Pass-44\n# DB_PASSWORD=Real-Pass-44\n# OLD_PASSWORD=Real-Pass-55", { placeholderMode: true });
+  assert.strictEqual(out, "DB_PASSWORD=<PASSWORD_1>\n# DB_PASSWORD=<PASSWORD_1>\n# OLD_PASSWORD=<PASSWORD_2>");
+});
+
+await test("commented config: ignore restores the value, and restore-redaction re-masks it", async () => {
+  const line = "# DB_PASSWORD=Real-Pass-66";
+  const scan = scanFiles([{ path: ".env", content: line }]);
+  const ignoreMap = { [ignoreKeyFor(".env", "DB_PASSWORD", "key_name_match")]: await hashValue("Real-Pass-66") };
+  const result = await applyIgnores(scan, ignoreMap);
+  assert.strictEqual(result.reportEntries.length, 0);
+  assert.strictEqual(result.sanitizedFiles[0].content, line);
+  assert.strictEqual(reapplyRedaction(result.sanitizedFiles, result.restoredEntries[0])[0].content, `# DB_PASSWORD=${MASK}`);
+});
+
+await test("idempotence: exact tool output is not re-reported; anything more still is", () => {
+  assert.deepStrictEqual(cfgScan(".env", "password=***REDACTED***").entries, []);
+  assert.deepStrictEqual(cfgScan(".env", 'password="***REDACTED***"').entries, []);
+  assert.deepStrictEqual(cfgScan(".env", 'password="<PASSWORD_1>"').entries, []);
+  const suffix = cfgScan(".env", "password=***REDACTED***-real-suffix");
+  assert.strictEqual(suffix.out, "password=***REDACTED***");
+  assert.strictEqual(suffix.entries.length, 1);
+  const glued = cfgScan(".env", "password=<PASSWORD_1>x");
+  assert.strictEqual(glued.out, "password=***REDACTED***");
+  assert.strictEqual(glued.entries.length, 1);
+});
+
+for (const placeholderMode of [false, true]) {
+  await test(`idempotence: re-scanning an already-sanitized project adds no findings (placeholderMode=${placeholderMode})`, () => {
+    const files = [
+      { path: ".env", content: "DB_PASSWORD=Real-Pass-77\n# OLD_PASSWORD=Real-Pass-88\nAPI_TOKEN='tok-Real-99'" },
+      { path: "web.xml", content: "<password>Real-Pass-11</password>\n<!-- <password>Real-Pass-12</password> -->" },
+      { path: "App.java", content: 'String password = "Real-Pass-13";\nif (password.equals("Real-Pass-14")) {}' },
+      { path: "app.py", content: 'secret = "Real-Pass-15"\nif token == "Real-Pass-16":\n    pass' },
+    ];
+    const first = scanFiles(files, { placeholderMode });
+    assert.ok(first.reportEntries.length >= 8);
+    for (const mode of [false, true]) {
+      const again = scanFiles(first.sanitizedFiles.map((f) => ({ path: f.path, content: f.content })), { placeholderMode: mode });
+      assert.deepStrictEqual(again.reportEntries.map((e) => `${e.file}:${e.line} ${e.rule} ${e.before}`), []);
+      assert.deepStrictEqual(again.sanitizedFiles.map((f) => f.content), first.sanitizedFiles.map((f) => f.content));
+    }
+  });
+}
+
+await test("commented config: secret-type key list has no bare key and no host/url/uri/endpoint/cert/keystore names", () => {
+  const banned = ["key", "auth", "host", "hostname", "url", "uri", "endpoint", "ip[_-]?address", "cert", "keystore", "truststore"];
+  for (const b of banned) assert.ok(!COMMENTED_SECRET_KEY_SOURCES.has(b), b);
+});
+
+await test("isCommentedSampleValue: minimum length 6 and slug-style values", () => {
+  assert.strictEqual(isCommentedSampleValue("abc12"), true);
+  assert.strictEqual(isCommentedSampleValue("hunter2"), false);
+  assert.strictEqual(isCommentedSampleValue("letmeinplease"), false);
+  assert.strictEqual(isCommentedSampleValue("rotate-me-quarterly"), true);
+  assert.strictEqual(isCommentedSampleValue("Rotate-Me-2"), false);
 });
 
 // -----------------------------------------------------------------------

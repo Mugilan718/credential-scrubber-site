@@ -4,14 +4,14 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Credential Scrubber — Frequently Asked Questions</title>
-<meta name="description" content="Answers to common questions about the Credential Scrubber online scanner and desktop app: what gets uploaded, how to verify your download, what Ignore does, and more." />
+<meta name="description" content="Answers to common questions about the Credential Scrubber online scanner: what gets uploaded, what Ignore does, and more." />
 <link rel="canonical" href="https://mugilan718.github.io/credential-scrubber-site/faq.html" />
 <link rel="icon" type="image/svg+xml" href="favicon.svg" />
 <meta name="theme-color" content="#0A0E17" />
 <meta property="og:type" content="website" />
 <meta property="og:site_name" content="Credential Scrubber" />
 <meta property="og:title" content="Credential Scrubber — Frequently Asked Questions" />
-<meta property="og:description" content="Answers to common questions about the Credential Scrubber online scanner and desktop app: what gets uploaded, how to verify your download, what Ignore does, and more." />
+<meta property="og:description" content="Answers to common questions about the Credential Scrubber online scanner: what gets uploaded, what Ignore does, and more." />
 <meta property="og:url" content="https://mugilan718.github.io/credential-scrubber-site/faq.html" />
 <meta property="og:image" content="https://mugilan718.github.io/credential-scrubber-site/og-image.png" />
 <meta property="og:image:width" content="1200" />
@@ -19,7 +19,7 @@
 <meta property="og:image:alt" content="Credential Scrubber: a shield icon with two redaction bars, next to the tagline 'Mask hardcoded secrets before you share code with AI'" />
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:title" content="Credential Scrubber — Frequently Asked Questions" />
-<meta name="twitter:description" content="Answers to common questions about the Credential Scrubber online scanner and desktop app: what gets uploaded, how to verify your download, what Ignore does, and more." />
+<meta name="twitter:description" content="Answers to common questions about the Credential Scrubber online scanner: what gets uploaded, what Ignore does, and more." />
 <meta name="twitter:image" content="https://mugilan718.github.io/credential-scrubber-site/og-image.png" />
 <meta name="twitter:image:alt" content="Credential Scrubber: a shield icon with two redaction bars, next to the tagline 'Mask hardcoded secrets before you share code with AI'" />
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -73,56 +73,14 @@
     <details class="faq-item" id="code-uploaded">
       <summary>Does my code get uploaded anywhere?</summary>
       <div class="faq-answer">
-        <p><strong>No, not with either version.</strong> The online scanner
+        <p><strong>No.</strong> The online scanner
         runs entirely in your browser - scanning, redaction, and the
         sanitized download are all produced client-side, and nothing is
         sent to a server (that's what the "Runs in your browser — nothing
-        uploaded" badge on the scanner page means literally). The desktop
-        app is a small local web server on your own machine
-        (<code>http://127.0.0.1:5057</code>) with no network calls -
-        everything runs locally, and no data leaves that machine. The
+        uploaded" badge on the scanner page means literally). The
         page itself loads its fonts and the zip library from Google
         Fonts and cdnjs, so those hosts can see that you visited - but
         the files you're scanning are never sent anywhere.</p>
-      </div>
-    </details>
-
-    <details class="faq-item" id="windows-warning">
-      <summary>Why does Windows say the desktop app is unrecognized or block it entirely?</summary>
-      <div class="faq-answer">
-        <p>The <code>.exe</code> is unsigned - code-signing certificates cost
-        money and aren't practical for a small open-source project to
-        maintain. Two different things can happen as a result:</p>
-        <ul>
-          <li><strong>Windows SmartScreen</strong> shows a dismissible
-          "unrecognized publisher" or "Windows protected your PC" warning.
-          This is expected for new, unsigned software and isn't by itself a
-          sign anything is wrong - you can choose to run it anyway after
-          verifying the checksum (see the next question).</li>
-          <li><strong>Smart App Control</strong>, or a managed Application
-          Control (WDAC/AppLocker) policy on a company-managed machine, can
-          block the executable <strong>outright, with no "Run anyway"
-          option</strong>. This is a stricter, non-dismissible response
-          that signing or a new release can't fix. If this happens, use
-          the <a href="scanner/index.html">online scanner</a> instead (no
-          download at all), or build the app yourself from source.</li>
-        </ul>
-      </div>
-    </details>
-
-    <details class="faq-item" id="verify-download">
-      <summary>How do I verify my download is genuine?</summary>
-      <div class="faq-answer">
-        <p>Check its SHA-256 checksum against the value published in that
-        specific release's notes on the
-        <a href="https://github.com/Mugilan718/credential-scrubber/releases/latest">GitHub Releases page</a>.</p>
-        <p>On Windows:</p>
-        <pre><code>certutil -hashfile CredentialScrubber.exe SHA256</code></pre>
-        <p>On Mac/Linux:</p>
-        <pre><code>shasum -a 256 CredentialScrubber.exe</code></pre>
-        <p>If the output doesn't match the checksum published for that
-        release, don't run the file - re-download it, and if it still
-        doesn't match, open an issue.</p>
       </div>
     </details>
 
@@ -178,6 +136,75 @@
         <code>+</code>-operator style. <strong>Not covered:</strong> a
         JavaScript/TypeScript template literal that spans multiple
         lines.</p>
+        <p><strong>Hardcoded comparisons</strong> - <strong>online
+        scanner only for now; the Windows desktop app does not have this
+        yet.</strong> In Java, Python, JavaScript/TypeScript, Go, C#, and
+        Dart, a string literal compared to a secret-looking name is
+        masked: <code>if (password == "...")</code> and
+        <code>!=</code> (plus <code>===</code>/<code>!==</code> in
+        JavaScript/TypeScript), index forms like
+        <code>sent['password'] == '...'</code> and
+        <code>config["token"] == "..."</code>, and in Java/C#
+        <code>password.equals("...")</code> or
+        <code>"...".equals(password)</code> (Java also
+        <code>equalsIgnoreCase</code>). Only the strong words
+        <code>password</code>, <code>passwd</code>, <code>pwd</code>,
+        <code>secret</code>, <code>token</code>, <code>apikey</code>,
+        <code>api_key</code>, and <code>credential</code> count, and only
+        when the name <em>ends</em> with one of them, optionally followed
+        by <code>Key</code> (so <code>userPassword</code>,
+        <code>db_password</code>, <code>apiToken</code>,
+        <code>clientSecret</code>, and <code>secretKey</code> match).
+        Deliberately <strong>not</strong> matched: names where the word
+        is followed by something else, like <code>passwordHash</code>,
+        <code>passwordField</code>, <code>tokenType</code>, or
+        <code>tokenStatus</code>; a bare <code>key</code> or
+        <code>auth</code> (so <code>e.key === 'Enter'</code> is left
+        alone); empty strings; comparisons against another variable; and
+        interpolation-only strings. Known false positive: a name ending in
+        <code>password</code> that holds something else, such as a
+        validation message - <code>errors.password === "tooShort"</code>
+        is masked. A password written inside a sentence or other free
+        text (a comment, a log message, a README) can't be detected this
+        way.</p>
+        <p><strong>Commented-out credentials</strong> - <strong>online
+        scanner; the Windows app may not have this.</strong> In code (Java,
+        Python, JavaScript/TypeScript, Go, C#, Dart), a commented-out
+        assignment is checked like any other line - <code>//</code>,
+        <code>#</code>, and <code>/* ... */</code> block comments, including
+        multi-line ones and trailing comments. In config files, a line
+        starting with <code>#</code>, <code>;</code>, <code>//</code> (or
+        <code>!</code> in <code>.properties</code>), or a one-line XML
+        comment such as <code>&lt;!-- &lt;password&gt;...&lt;/password&gt;
+        --&gt;</code>, has its value masked in place, keeping the comment
+        marker and line layout - but only when the name is secret-type
+        (password, passwd, pwd, secret, token, API key, access key, private
+        key, client secret, credential, encryption/signing/session key) and
+        the value looks like a real credential. Strong shapes (AWS keys,
+        GitHub/Slack tokens, JWTs, URLs with embedded credentials, private
+        keys) are caught in any comment, whatever the name. Because
+        commented config is mostly documentation and sample values, these
+        are deliberately <strong>not</strong> masked in a comment: free
+        text (<code># the password is hunter2</code>, or
+        <code># old password: X</code> where the "name" contains a space);
+        passphrases or any value containing a space; values shorter than 6
+        characters; slug-style values made only of lowercase words joined
+        by <code>-</code>, <code>_</code>, or <code>.</code> with no digits
+        (<code>generate-with-openssl-rand</code>); well-known defaults
+        (<code>admin</code>, <code>root</code>, <code>guest</code>,
+        <code>postgres</code>, <code>password</code>, <code>secret</code>,
+        <code>test</code>, <code>changeme</code>, <code>changeit</code>);
+        values containing <code>example</code>, <code>change</code>,
+        <code>sample</code>, or <code>dummy</code> - so a real password
+        containing one of those words in a comment will be missed; template
+        values such as <code>${...}</code>, <code>{{...}}</code>,
+        <code>%...%</code>, <code>%(...)s</code>, or <code>&lt;...&gt;</code>;
+        and names like <code>host</code>, <code>url</code>, or
+        <code>auth.key</code>. An unrecognized file type (for example a
+        <code>.rb</code> or <code>.tfvars</code> file) only gets the strong
+        shapes, in comments or not, so a multi-line block comment there is
+        not checked for names at all. Uncommented lines are unaffected: a
+        secret-looking name is always masked there.</p>
         <p>In any of these languages, a constant whose name looks like a
         secret (for example <code>tokenType</code> or
         <code>apiKeyHeader</code>) is masked even when its value isn't
@@ -261,6 +288,30 @@
       </div>
     </details>
 
+    <details class="faq-item" id="whole-folder-download">
+      <summary>Can I download the whole folder but only clean some files?</summary>
+      <div class="faq-answer">
+        <p>Yes, in the online scanner. By default the download contains
+        <strong>only the files you selected</strong>, sanitized - that
+        copy is the one that's safe to share. Next to "Generate sanitized
+        file" you can instead choose <em>Whole folder</em>: the files you
+        selected are scanned and sanitized as usual, and every other file
+        is copied into the zip <strong>unchanged</strong>. Folders like
+        <code>.git</code> and <code>node_modules</code> are still left
+        out.</p>
+        <p>This is for keeping a full working copy for yourself.
+        <strong>It is not safe to share</strong>: the unselected files were
+        never scanned, so any real password, key or token in them is still
+        there. To make that hard to miss, the scanner shows a red warning
+        listing the unselected config and code files, asks you to confirm
+        before generating, names the download
+        <code>PARTIALLY-sanitized-project.zip</code>, and puts a
+        <code>README-NOT-FULLY-SANITIZED.txt</code> at the top of the zip
+        that lists every file copied unchanged. The choice resets to
+        "Selected files only" on every scan and every visit.</p>
+      </div>
+    </details>
+
     <details class="faq-item" id="browser-support">
       <summary>Which browsers does the online scanner work in?</summary>
       <div class="faq-answer">
@@ -287,34 +338,19 @@
         Ignored values are kept as a one-way hash, never the real value,
         so a changed value always reappears flagged rather than staying
         silently hidden.</p>
-        <p>In the desktop app, scan history is kept in a local SQLite
-        database in your OS's per-user application-data directory, so it
-        persists across restarts on that machine.</p>
       </div>
     </details>
 
     <details class="faq-item" id="online-vs-desktop">
-      <summary>Online scanner vs. desktop app - what's the difference?</summary>
+      <summary>Is there a desktop app?</summary>
       <div class="faq-answer">
-        <p>Both use the same detection engine and both run entirely
-        locally. The main differences:</p>
-        <ul>
-          <li><strong>Install:</strong> the online scanner needs nothing -
-          open it in a browser. The desktop app is a Windows
-          <code>.exe</code>, or can be run from source on Mac/Linux.</li>
-          <li><strong>Output:</strong> the online scanner produces a
-          downloadable <code>.zip</code> via an explicit "Generate" step.
-          The desktop app writes the sanitized copy directly to an output
-          folder you choose (after a preview step).</li>
-          <li><strong>Git changed-files mode:</strong> only the desktop
-          app has it (scan just what's changed in a git repo, not the
-          whole project every time). The online scanner always does a
-          full pass.</li>
-          <li><strong>History persistence:</strong> the desktop app's
-          history survives restarts via a local database; the online
-          scanner's is per-browser and lost if that browser's site data
-          is cleared.</li>
-        </ul>
+        <p>The Windows app is not currently offered from this site.
+        Everything here is the online scanner: nothing to install, and it
+        runs entirely in your browser.</p>
+        <p>A few things the online scanner doesn't do: it has no git
+        changed-files mode (every scan is a full pass over the folder you
+        give it), and its scan history is kept per-browser, so it's lost if
+        that browser's site data is cleared.</p>
       </div>
     </details>
 
