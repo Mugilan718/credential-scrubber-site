@@ -2037,7 +2037,7 @@ function outputFixture() {
   const bigBytes = Buffer.alloc(2 * 1024 * 1024 + 100, 0x78);
   const scanned = scanFiles([
     { path: "proj/module-a/src/main/resources/application.properties", content: "spring.datasource.password=SuperSecret123!\n" },
-    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_--------FAKEFAKEFAKE1234567890abcd"; }\n' },
+    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_---------FAKEFAKEFAKE1234567890abcd"; }\n' },
     { path: "proj/module-a/src/main/resources/config.yml", content: "server:\n  port: 8080\n" },
   ]);
   const skipped = [
@@ -2501,7 +2501,7 @@ const COMMENTED_DO_NOT_MASK = [
   [".env", "# JWT_SECRET=please-change-this-secret"],
   [".env", "# token=put-your-token-here"],
   [".env", "# password=replace_me"],
-  [".env", "# api_key=sk_test_--xxx"],
+  [".env", "# api_key=sk_test_---xxx"],
   [".env", "# password=********"],
   [".env", "# password=<set-me>"],
   [".env", "# password=${DB_PASSWORD}"],
