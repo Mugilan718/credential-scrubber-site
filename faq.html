@@ -167,6 +167,44 @@
         is masked. A password written inside a sentence or other free
         text (a comment, a log message, a README) can't be detected this
         way.</p>
+        <p><strong>Commented-out credentials</strong> - <strong>online
+        scanner; the Windows app may not have this.</strong> In code (Java,
+        Python, JavaScript/TypeScript, Go, C#, Dart), a commented-out
+        assignment is checked like any other line - <code>//</code>,
+        <code>#</code>, and <code>/* ... */</code> block comments, including
+        multi-line ones and trailing comments. In config files, a line
+        starting with <code>#</code>, <code>;</code>, <code>//</code> (or
+        <code>!</code> in <code>.properties</code>), or a one-line XML
+        comment such as <code>&lt;!-- &lt;password&gt;...&lt;/password&gt;
+        --&gt;</code>, has its value masked in place, keeping the comment
+        marker and line layout - but only when the name is secret-type
+        (password, passwd, pwd, secret, token, API key, access key, private
+        key, client secret, credential, encryption/signing/session key) and
+        the value looks like a real credential. Strong shapes (AWS keys,
+        GitHub/Slack tokens, JWTs, URLs with embedded credentials, private
+        keys) are caught in any comment, whatever the name. Because
+        commented config is mostly documentation and sample values, these
+        are deliberately <strong>not</strong> masked in a comment: free
+        text (<code># the password is hunter2</code>, or
+        <code># old password: X</code> where the "name" contains a space);
+        passphrases or any value containing a space; values shorter than 6
+        characters; slug-style values made only of lowercase words joined
+        by <code>-</code>, <code>_</code>, or <code>.</code> with no digits
+        (<code>generate-with-openssl-rand</code>); well-known defaults
+        (<code>admin</code>, <code>root</code>, <code>guest</code>,
+        <code>postgres</code>, <code>password</code>, <code>secret</code>,
+        <code>test</code>, <code>changeme</code>, <code>changeit</code>);
+        values containing <code>example</code>, <code>change</code>,
+        <code>sample</code>, or <code>dummy</code> - so a real password
+        containing one of those words in a comment will be missed; template
+        values such as <code>${...}</code>, <code>{{...}}</code>,
+        <code>%...%</code>, <code>%(...)s</code>, or <code>&lt;...&gt;</code>;
+        and names like <code>host</code>, <code>url</code>, or
+        <code>auth.key</code>. An unrecognized file type (for example a
+        <code>.rb</code> or <code>.tfvars</code> file) only gets the strong
+        shapes, in comments or not, so a multi-line block comment there is
+        not checked for names at all. Uncommented lines are unaffected: a
+        secret-looking name is always masked there.</p>
         <p>In any of these languages, a constant whose name looks like a
         secret (for example <code>tokenType</code> or
         <code>apiKeyHeader</code>) is masked even when its value isn't
