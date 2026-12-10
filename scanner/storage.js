@@ -227,7 +227,11 @@ async function clearFolderHandle(db) {
  * path that existed-but-was-unchecked apart from a path that's genuinely
  * new (see scanner-engine.js's reapplySavedSelection()).
  */
-async function saveFolderFilter(db, allPaths, checkedPaths) {
+// `options.keyFormat` records how the paths were written (scanner-ui.js
+// saves "root-stripped" selection keys - see scanner-engine.js's
+// selectionKey()); a record without it predates that and is matched
+// leniently (matchSavedSelection()'s `legacy` mode).
+async function saveFolderFilter(db, allPaths, checkedPaths, options = {}) {
   const tx = db.transaction(FOLDER_FILTER_STORE, "readwrite");
   const record = {
     id: FOLDER_FILTER_ID,
@@ -235,6 +239,7 @@ async function saveFolderFilter(db, allPaths, checkedPaths) {
     checkedPaths: Array.from(checkedPaths),
     savedAt: Date.now(),
   };
+  if (options.keyFormat) record.keyFormat = options.keyFormat;
   await promisifyRequest(tx.objectStore(FOLDER_FILTER_STORE).put(record));
   return record;
 }

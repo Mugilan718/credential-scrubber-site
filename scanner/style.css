@@ -762,6 +762,15 @@ a { color: inherit; }
   margin: 0 0 12px;
 }
 
+.partial-output-note {
+  color: var(--ink) !important;
+  font-weight: 600;
+}
+
+.folder-tree-note {
+  margin: 8px 0;
+}
+
 .stale-zip-note {
   color: var(--danger) !important;
   font-weight: 600;

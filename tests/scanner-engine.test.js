@@ -23,7 +23,8 @@ const {
   collectFilesFromDirectoryHandle,
   SKIP_DIRS, buildFileTree, indexFileTree, collectFilePaths,
   getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
-  reapplySavedSelection,
+  reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
+  buildOutputFileList,
 } = require(path.join(__dirname, "..", "scanner-engine.js"));
 const { buildFakeDirectory } = require(path.join(__dirname, "fake-fs-access.js"));
 
@@ -2021,6 +2022,144 @@ await test("PEM encryption header lines (Proc-Type:, DEK-Info:) are treated as k
   const written = sanitizedFiles[0].content;
   assert.ok(!written.includes("MIIEpQIBAAKCAQEA"));
   assert.strictEqual(written.split("\n").length, encrypted.split(/\r?\n/).length);
+});
+
+// -----------------------------------------------------------------------
+// Zip contents follow the selection - buildOutputFileList()
+// -----------------------------------------------------------------------
+
+function outputFixture() {
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
+  const bigBytes = Buffer.alloc(2 * 1024 * 1024 + 100, 0x78);
+  const scanned = scanFiles([
+    { path: "proj/module-a/src/main/resources/application.properties", content: "spring.datasource.password=SuperSecret123!\n" },
+    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_-FAKEFAKEFAKE1234567890abcd"; }\n' },
+    { path: "proj/module-a/src/main/resources/config.yml", content: "server:\n  port: 8080\n" },
+  ]);
+  const skipped = [
+    { path: "proj/module-a/logo.png", content: pngBytes, binary: true, rawFile: true, unscannedReason: "binary" },
+    { path: "proj/module-a/big.log", content: bigBytes, binary: true, rawFile: true, unscannedReason: "oversize" },
+  ];
+  const allPaths = scanned.sanitizedFiles.map((f) => f.path).concat(skipped.map((f) => f.path));
+  return { scanned, skipped, allPaths, pngBytes, bigBytes };
+}
+
+await test("buildOutputFileList: selecting only one file gives exactly one zip entry, sanitized", () => {
+  const { scanned, skipped } = outputFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(["proj/module-a/src/main/resources/application.properties"]));
+  assert.deepStrictEqual(out.map((f) => f.path), ["proj/module-a/src/main/resources/application.properties"]);
+  assert.ok(!out[0].content.includes("SuperSecret123!"));
+});
+
+await test("buildOutputFileList: selecting everything keeps every file, skipped binary/oversized ones byte-identical", () => {
+  const { scanned, skipped, allPaths, pngBytes, bigBytes } = outputFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(allPaths));
+  assert.deepStrictEqual(out.map((f) => f.path).sort(), allPaths.slice().sort());
+  const png = out.find((f) => f.path.endsWith("logo.png"));
+  const big = out.find((f) => f.path.endsWith("big.log"));
+  assert.ok(Buffer.compare(png.content, pngBytes) === 0);
+  assert.ok(Buffer.compare(big.content, bigBytes) === 0);
+  assert.strictEqual(png, skipped[0]); // passed through untouched, not copied/re-encoded
+});
+
+await test("buildOutputFileList: a folder selection includes only files under that folder", () => {
+  const { scanned, skipped, allPaths } = outputFixture();
+  const index = indexFileTree(buildFileTree(allPaths));
+  const folder = index.get("proj/module-a/src/main/resources");
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(collectFilePaths(folder)));
+  assert.deepStrictEqual(out.map((f) => f.path).sort(), [
+    "proj/module-a/src/main/resources/application.properties",
+    "proj/module-a/src/main/resources/config.yml",
+  ]);
+});
+
+await test("buildOutputFileList: unselected binary/oversized files are never carried into the zip", () => {
+  const { scanned, skipped } = outputFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(["proj/module-a/src/main/java/App.java", "proj/module-a/logo.png"]));
+  assert.deepStrictEqual(out.map((f) => f.path).sort(), ["proj/module-a/logo.png", "proj/module-a/src/main/java/App.java"]);
+});
+
+await test("buildOutputFileList: an empty (or missing) selection gives an empty list, never the full folder", () => {
+  const { scanned, skipped } = outputFixture();
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, new Set()), []);
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, null), []);
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, undefined), []);
+});
+
+await test("buildOutputFileList: a selected skipped file whose content couldn't be read is left out", () => {
+  const out = buildOutputFileList([], [{ path: "x.png", reason: "binary" }], new Set(["x.png"]));
+  assert.deepStrictEqual(out, []);
+});
+
+// -----------------------------------------------------------------------
+// Portable saved selections - commonRootFolder/selectionKey/matchSavedSelection
+// -----------------------------------------------------------------------
+
+const WITH_ROOT = [ // "Choose folder" / drag-and-drop naming
+  "proj/module-a/big.log", "proj/module-a/logo.png", "proj/module-a/src/main/java/App.java",
+  "proj/module-a/src/main/resources/application.properties", "proj/module-a/src/main/resources/config.yml",
+];
+const NO_ROOT = WITH_ROOT.map((p) => p.slice("proj/".length)); // remembered-folder naming
+
+await test("commonRootFolder: the shared first segment, or null when there isn't exactly one", () => {
+  assert.strictEqual(commonRootFolder(WITH_ROOT), "proj");
+  assert.strictEqual(commonRootFolder(["a/x.txt", "b/y.txt"]), null);
+  assert.strictEqual(commonRootFolder(["a/x.txt", "top.txt"]), null);
+  assert.strictEqual(commonRootFolder(["loose.txt"]), null);
+});
+
+await test("selectionKey: strips the given root folder name, and only that", () => {
+  assert.strictEqual(selectionKey("proj/src/a.txt", "proj"), "src/a.txt");
+  assert.strictEqual(selectionKey("src/a.txt", null), "src/a.txt");
+  assert.strictEqual(selectionKey("project2/a.txt", "proj"), "project2/a.txt");
+});
+
+await test("cross-method: select one file via Choose folder, reload via remembered folder, Use last selection -> 1 of 5, not 5 of 5", () => {
+  const root = commonRootFolder(WITH_ROOT);
+  const checked = ["proj/module-a/src/main/resources/application.properties"];
+  const savedAll = WITH_ROOT.map((p) => selectionKey(p, root));
+  const savedChecked = checked.map((p) => selectionKey(p, root));
+  const match = matchSavedSelection(NO_ROOT, savedAll, savedChecked, { rootName: null });
+  assert.deepStrictEqual([...match.checkedPaths], ["module-a/src/main/resources/application.properties"]);
+  assert.strictEqual(match.matchedCount, 5);
+  assert.strictEqual(match.savedCount, 5);
+});
+
+await test("cross-method: select one file via remembered folder, reload via Choose folder/drag-and-drop -> 1 of 5", () => {
+  const match = matchSavedSelection(WITH_ROOT, NO_ROOT, ["module-a/src/main/resources/application.properties"], { rootName: "proj" });
+  assert.deepStrictEqual([...match.checkedPaths], ["proj/module-a/src/main/resources/application.properties"]);
+  assert.strictEqual(match.matchedCount, 5);
+});
+
+await test("legacy record saved WITH the root name still matches files loaded without it (and with it)", () => {
+  const legacyChecked = ["proj/module-a/src/main/resources/application.properties"];
+  const viaHandle = matchSavedSelection(NO_ROOT, WITH_ROOT, legacyChecked, { rootName: null, legacy: true });
+  assert.deepStrictEqual([...viaHandle.checkedPaths], ["module-a/src/main/resources/application.properties"]);
+  assert.strictEqual(viaHandle.matchedCount, 5);
+  const viaInput = matchSavedSelection(WITH_ROOT, WITH_ROOT, legacyChecked, { rootName: "proj", legacy: true });
+  assert.deepStrictEqual([...viaInput.checkedPaths], legacyChecked);
+});
+
+await test("legacy record saved WITHOUT a root name (remembered folder) matches files loaded with it", () => {
+  const match = matchSavedSelection(WITH_ROOT, NO_ROOT, ["module-a/logo.png"], { rootName: "proj", legacy: true });
+  assert.deepStrictEqual([...match.checkedPaths], ["proj/module-a/logo.png"]);
+  assert.strictEqual(match.matchedCount, 5);
+});
+
+await test("matchSavedSelection: nothing matching reports matchedCount 0 (caller skips the prompt)", () => {
+  const match = matchSavedSelection(WITH_ROOT, ["other/a.txt", "other/b.txt"], ["other/a.txt"], { rootName: "proj" });
+  assert.strictEqual(match.matchedCount, 0);
+  assert.strictEqual(match.savedCount, 2);
+  assert.strictEqual(match.checkedPaths.size, 5);
+});
+
+await test("matchSavedSelection: partial match reports X of Y saved items matched", () => {
+  const saved = ["module-a/logo.png", "module-a/big.log", "module-a/gone.txt"];
+  const match = matchSavedSelection(WITH_ROOT, saved, ["module-a/logo.png"], { rootName: "proj" });
+  assert.strictEqual(match.matchedCount, 2);
+  assert.strictEqual(match.savedCount, 3);
+  // matched+checked kept, matched+unchecked dropped, new files default checked
+  assert.deepStrictEqual([...match.checkedPaths].sort(), WITH_ROOT.filter((p) => !p.endsWith("big.log")).sort());
 });
 
 // -----------------------------------------------------------------------

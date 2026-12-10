@@ -355,6 +355,15 @@ await test("saveFolderFilter() overwrites the previously saved selection (single
   assert.deepStrictEqual(record.checkedPaths, []);
 });
 
+await test("saveFolderFilter() stores keyFormat when given, and omits it otherwise (older records have none)", async () => {
+  resetFakeIndexedDB();
+  const db = await openScannerDB();
+  await saveFolderFilter(db, ["a.txt"], ["a.txt"], { keyFormat: "root-stripped" });
+  assert.strictEqual((await getFolderFilter(db)).keyFormat, "root-stripped");
+  await saveFolderFilter(db, ["a.txt"], ["a.txt"]);
+  assert.strictEqual((await getFolderFilter(db)).keyFormat, undefined);
+});
+
 await test("clearFolderFilter() forgets the saved selection", async () => {
   resetFakeIndexedDB();
   const db = await openScannerDB();

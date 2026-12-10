@@ -1358,16 +1358,102 @@ function filterFilesByCheckedPaths(files, checkedPaths) {
  * Pure function: takes plain arrays/iterables of path strings, returns a
  * new Set, never mutates any input.
  */
-function reapplySavedSelection(currentPaths, savedAllPaths, savedCheckedPaths) {
-  const savedAllSet = new Set(savedAllPaths);
-  const savedCheckedSet = new Set(savedCheckedPaths);
-  const result = new Set();
-  for (const path of currentPaths) {
-    if (!savedAllSet.has(path) || savedCheckedSet.has(path)) {
-      result.add(path);
+function reapplySavedSelection(currentPaths, savedAllPaths, savedCheckedPaths, options = {}) {
+  return matchSavedSelection(currentPaths, savedAllPaths, savedCheckedPaths, options).checkedPaths;
+}
+
+// ---------------------------------------------------------------------
+// Portable saved selections. The three ways of loading a folder name the
+// same file differently: "Choose folder" (webkitRelativePath) and a
+// dropped folder include the picked folder's own name as the first path
+// segment ("proj/src/a.txt"), while the remembered-folder (File System
+// Access) walk starts INSIDE the folder ("src/a.txt"). A selection is
+// therefore saved and matched by its selection key - the path with that
+// root folder name stripped - so it carries across all three methods.
+// ---------------------------------------------------------------------
+
+/**
+ * The single top-level folder every path sits under, or null if there
+ * isn't exactly one (loose files dropped, several items dropped, or a
+ * file at the top level). "Choose folder" and a dropped single folder
+ * always have one; the remembered-folder walk never includes it, so its
+ * caller passes null instead of calling this.
+ */
+function commonRootFolder(paths) {
+  let root = null;
+  for (const p of paths) {
+    const slash = p.indexOf("/");
+    if (slash <= 0) return null;
+    const first = p.slice(0, slash);
+    if (root === null) root = first;
+    else if (root !== first) return null;
+  }
+  return root;
+}
+
+/** `path` with the leading `rootName/` removed - the form a selection is saved and matched in. */
+function selectionKey(path, rootName) {
+  return rootName && path.startsWith(rootName + "/") ? path.slice(rootName.length + 1) : path;
+}
+
+/**
+ * reapplySavedSelection() plus match statistics. `options.rootName` is the
+ * CURRENT load's root folder name (see commonRootFolder()): current paths
+ * are compared by selectionKey(). `options.legacy` marks a record saved by
+ * an older version, before keys were normalized - its paths may or may
+ * not start with a root folder name, so each saved path is also tried
+ * with its first segment stripped, and each current path is also tried
+ * in full. An exact match always wins over a stripped one.
+ *
+ * Returns { checkedPaths: Set (of CURRENT paths), matchedCount (saved
+ * entries that matched a current file), savedCount }. Pure.
+ */
+function matchSavedSelection(currentPaths, savedAllPaths, savedCheckedPaths, options = {}) {
+  const rootName = options.rootName || null;
+  const legacy = !!options.legacy;
+  const savedChecked = new Set(savedCheckedPaths);
+  const lookup = new Map(); // candidate key -> saved path it came from
+  for (const p of savedAllPaths) lookup.set(p, p);
+  if (legacy) {
+    for (const p of savedAllPaths) {
+      const slash = p.indexOf("/");
+      const stripped = slash > 0 ? p.slice(slash + 1) : null;
+      if (stripped && !lookup.has(stripped)) lookup.set(stripped, p);
     }
   }
-  return result;
+  const checkedPaths = new Set();
+  const matchedSaved = new Set();
+  for (const path of currentPaths) {
+    let origin = lookup.get(selectionKey(path, rootName));
+    if (origin === undefined && legacy) origin = lookup.get(path);
+    if (origin === undefined) {
+      checkedPaths.add(path); // genuinely new - defaults to checked
+    } else {
+      matchedSaved.add(origin);
+      if (savedChecked.has(origin)) checkedPaths.add(path);
+    }
+  }
+  return { checkedPaths, matchedCount: matchedSaved.size, savedCount: new Set(savedAllPaths).size };
+}
+
+/**
+ * Exactly what goes into the generated zip: the scanned (sanitized)
+ * files plus the binary/oversized files that skipped scanning, each kept
+ * ONLY if its path is in `checkedPaths`. A skipped file without content
+ * (its File object couldn't be read) is left out. Never falls back to
+ * "everything": a missing or empty `checkedPaths` yields []. Pure -
+ * entries are passed through as-is (skipped files stay byte-identical).
+ */
+function buildOutputFileList(sanitizedFiles, skippedFiles, checkedPaths) {
+  if (!checkedPaths || checkedPaths.size === 0) return [];
+  const out = [];
+  for (const f of sanitizedFiles || []) {
+    if (checkedPaths.has(f.path)) out.push(f);
+  }
+  for (const f of skippedFiles || []) {
+    if (checkedPaths.has(f.path) && f.content != null) out.push(f);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------
@@ -1628,7 +1714,8 @@ if (typeof module !== "undefined") {
     SKIP_DIRS,
     buildFileTree, indexFileTree, collectFilePaths,
     getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
-    reapplySavedSelection,
+    reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
+    buildOutputFileList,
     getBaseRuleSnapshot,
   };
 }

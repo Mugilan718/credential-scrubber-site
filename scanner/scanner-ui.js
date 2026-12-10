@@ -14,6 +14,11 @@
   const generateBtn = document.getElementById("generateBtn");
   const downloadGeneratedBtn = document.getElementById("downloadGeneratedBtn");
   const staleZipNote = document.getElementById("staleZipNote");
+  const partialOutputNote = document.getElementById("partialOutputNote");
+  const folderTreeNote = document.getElementById("folderTreeNote");
+  // Stored on saved folder-filter records whose paths are selection keys
+  // (root folder name stripped); records without it predate that.
+  const SELECTION_KEY_FORMAT = "root-stripped";
   const scanAgainBtn = document.getElementById("scanAgainBtn");
   const scanAgainSourceNote = document.getElementById("scanAgainSourceNote");
   const startOverBtn = document.getElementById("startOverBtn");
@@ -136,6 +141,13 @@
   // and scanner-engine.js's reapplySavedSelection().
   let pendingAllPaths = [];
   let pendingSavedFilter = null;
+  // matchSavedSelection() result for pendingSavedFilter against this load.
+  let pendingSavedMatch = null;
+  // The loaded folder's own name when it leads every path ("Choose folder",
+  // a dropped folder), else null (remembered folder) - see
+  // scanner-engine.js's commonRootFolder()/selectionKey(). Saved
+  // selections are keyed without it so they carry across input methods.
+  let pendingRootName = null;
 
   // This browser's local rule overrides (Phase 4) - loaded once at
   // startup, kept in memory, and persisted back to IndexedDB after every
@@ -305,7 +317,8 @@
     }
 
     const unscanned = rawFilesForZip.map((f) => ({ path: f.path, reason: f.unscannedReason }));
-    await presentFolderTree(readable, rawFilesForZip, unscanned);
+    const rootName = commonRootFolder(files.map((f) => f.relativePath || f.webkitRelativePath || f.name));
+    await presentFolderTree(readable, rawFilesForZip, unscanned, { rootName });
   }
 
   /**
@@ -317,7 +330,7 @@
    * Does NOT scan yet - scanning happens only once the user confirms via
    * "Scan selected files".
    */
-  async function presentFolderTree(readable, rawFilesForZip, unscannedFiles = []) {
+  async function presentFolderTree(readable, rawFilesForZip, unscannedFiles = [], { rootName = null } = {}) {
     // scanFiles() silently drops any path under a SKIP_DIRS segment
     // (.git, node_modules, etc.) regardless of what's checked - filtering
     // them out of the tree too keeps "N of M files selected" honest and
@@ -330,6 +343,10 @@
 
     const allPaths = pendingReadable.map((f) => f.path).concat(pendingRawFilesForZip.map((f) => f.path));
     pendingAllPaths = allPaths;
+    pendingRootName = rootName;
+    pendingSavedFilter = null;
+    pendingSavedMatch = null;
+    setFolderTreeNote(null);
     currentTree = buildFileTree(allPaths);
     treeIndex = indexFileTree(currentTree);
     checkedPaths = new Set(allPaths); // everything included by default, until a saved filter says otherwise
@@ -342,16 +359,26 @@
     if (!folderTreeState) {
       // No tree UI available for some reason - fall back to scanning
       // everything, rather than leaving the user stuck on a blank page.
-      await scanReadableFiles(pendingReadable, pendingRawFilesForZip, pendingUnscannedFiles);
+      await scanReadableFiles(pendingReadable, pendingRawFilesForZip, pendingUnscannedFiles, scopeOptions());
       return;
     }
 
     const db = await getDb();
     const savedFilter = db ? await ScannerStorage.getFolderFilter(db) : null;
-    if (savedFilter && folderFilterPromptState) {
-      pendingSavedFilter = savedFilter;
-      folderFilterPromptState.classList.remove("hidden");
-      return; // wait for the user to choose "use last" or "start fresh"
+    if (savedFilter && savedFilter.allPaths && savedFilter.allPaths.length) {
+      const match = matchSavedSelection(allPaths, savedFilter.allPaths, savedFilter.checkedPaths || [], {
+        rootName,
+        legacy: savedFilter.keyFormat !== SELECTION_KEY_FORMAT,
+      });
+      if (match.matchedCount > 0 && folderFilterPromptState) {
+        pendingSavedFilter = savedFilter;
+        pendingSavedMatch = match;
+        folderFilterPromptState.classList.remove("hidden");
+        return; // wait for the user to choose "use last" or "start fresh"
+      }
+      // Nothing saved matches this folder - never silently "reuse" a
+      // selection that would amount to everything checked; say so instead.
+      setFolderTreeNote("Your last selection didn't match this folder, so everything is selected. Deselect what you don't need.");
     }
 
     folderTreeState.classList.remove("hidden");
@@ -360,10 +387,13 @@
 
   if (useLastSelectionBtn) {
     useLastSelectionBtn.addEventListener("click", () => {
-      if (pendingSavedFilter) {
-        checkedPaths = reapplySavedSelection(pendingAllPaths, pendingSavedFilter.allPaths, pendingSavedFilter.checkedPaths);
+      if (pendingSavedMatch) {
+        checkedPaths = pendingSavedMatch.checkedPaths;
+        const { matchedCount, savedCount } = pendingSavedMatch;
+        setFolderTreeNote(matchedCount < savedCount ? `Reused last selection: ${matchedCount} of ${savedCount} saved items matched` : null);
       }
       pendingSavedFilter = null;
+      pendingSavedMatch = null;
       if (folderFilterPromptState) folderFilterPromptState.classList.add("hidden");
       if (folderTreeState) {
         folderTreeState.classList.remove("hidden");
@@ -376,6 +406,8 @@
     useFreshSelectionBtn.addEventListener("click", () => {
       checkedPaths = new Set(pendingAllPaths); // everything checked
       pendingSavedFilter = null;
+      pendingSavedMatch = null;
+      setFolderTreeNote(null);
       if (folderFilterPromptState) folderFilterPromptState.classList.add("hidden");
       if (folderTreeState) {
         folderTreeState.classList.remove("hidden");
@@ -506,12 +538,17 @@
       // Remember this selection for next time - same local-only storage
       // approach as scan history/ignores (see storage.js's module comment).
       const db = await getDb();
-      if (db) await ScannerStorage.saveFolderFilter(db, pendingAllPaths, Array.from(checkedPaths));
+      // Saved by selection key (root folder name stripped) so the same
+      // selection matches whichever input method loads this folder next.
+      const toKey = (p) => selectionKey(p, pendingRootName);
+      if (db) {
+        await ScannerStorage.saveFolderFilter(db, pendingAllPaths.map(toKey), Array.from(checkedPaths).map(toKey), { keyFormat: SELECTION_KEY_FORMAT });
+      }
 
       const filteredReadable = filterFilesByCheckedPaths(pendingReadable, checkedPaths);
       const filteredRaw = filterFilesByCheckedPaths(pendingRawFilesForZip, checkedPaths);
       const filteredUnscanned = filterFilesByCheckedPaths(pendingUnscannedFiles, checkedPaths);
-      await scanReadableFiles(filteredReadable, filteredRaw, filteredUnscanned);
+      await scanReadableFiles(filteredReadable, filteredRaw, filteredUnscanned, scopeOptions());
     });
   }
 
@@ -524,8 +561,26 @@
       pendingRawFilesForZip = [];
       pendingAllPaths = [];
       pendingSavedFilter = null;
+      pendingSavedMatch = null;
+      pendingRootName = null;
       currentTree = null;
     });
+  }
+
+  /** Short note shown above the folder tree (saved-selection outcome); null hides it. */
+  function setFolderTreeNote(text) {
+    if (!folderTreeNote) return;
+    folderTreeNote.textContent = text || "";
+    folderTreeNote.classList.toggle("hidden", !text);
+  }
+
+  /**
+   * The selection scope for scanReadableFiles(): which paths may reach the
+   * zip, and the selected-of-total counts behind the partial-output note.
+   */
+  function scopeOptions(extra = {}) {
+    const selected = pendingAllPaths.filter((p) => checkedPaths.has(p));
+    return { checkedPaths: new Set(selected), selectedCount: selected.length, totalCount: pendingAllPaths.length, ...extra };
   }
 
   /**
@@ -540,7 +595,10 @@
    * scanFiles()'s narrower isLikelyTextFile() still treats as binary) into
    * one list for the "N files were copied without being checked" notice.
    */
-  async function scanReadableFiles(readable, rawFilesForZip, unscannedFiles = [], { isRescan = false } = {}) {
+  async function scanReadableFiles(readable, rawFilesForZip, unscannedFiles = [], { isRescan = false, checkedPaths: scope = null, selectedCount = null, totalCount = null } = {}) {
+    // Without an explicit scope (e.g. the no-tree fallback), the files
+    // handed in ARE the selection - callers have already filtered them.
+    if (!scope) scope = new Set(readable.map((f) => f.path).concat((rawFilesForZip || []).map((f) => f.path)));
     // A re-scan ("Scan again") only invalidates whatever was already
     // generated for download (see Phase B) - a brand-new scan of a freshly
     // chosen folder has no such prior result to speak of, so it gets a
@@ -582,11 +640,13 @@
       scanResult = await applyIgnores(scanResult, ignoreMap);
     }
 
-    lastSanitizedFiles = scanResult.sanitizedFiles.concat(rawFilesForZip || []);
+    // Only selected files ever reach the zip - see buildOutputFileList().
+    lastSanitizedFiles = buildOutputFileList(scanResult.sanitizedFiles, rawFilesForZip, scope);
     lastReportEntries = scanResult.reportEntries;
     lastFilesScanned = readable.length;
-    lastUnscannedFiles = (unscannedFiles || []).concat(scanResult.unscannedFiles || []);
+    lastUnscannedFiles = (unscannedFiles || []).concat(scanResult.unscannedFiles || []).filter((f) => scope.has(f.path));
     renderUnscannedFilesNotice(lastUnscannedFiles);
+    renderPartialOutputNote(selectedCount, totalCount);
     // Reflects everything actually suppressed/restored in THIS pass -
     // whether ignored earlier this session or persisted from a previous
     // one - rather than being wiped on every scan regardless of whether
@@ -635,6 +695,16 @@
         staleZipNote.classList.add("hidden");
       }
     }
+  }
+
+  /** "Partial output" note near Generate/Download whenever selected < total. */
+  function renderPartialOutputNote(selected, total) {
+    if (!partialOutputNote) return;
+    const partial = selected != null && total != null && selected < total;
+    partialOutputNote.textContent = partial
+      ? `Partial output: only ${selected} of ${total} files were selected, so only those are in the download. This is not a complete copy of the folder.`
+      : "";
+    partialOutputNote.classList.toggle("hidden", !partial);
   }
 
   /** Marks the current generated zip (if any) stale - an ignore/restore/re-scan happened since. */
@@ -1195,6 +1265,15 @@
   // stay downloadable.
   if (generateBtn) {
     generateBtn.addEventListener("click", async () => {
+      if (!lastSanitizedFiles.length) {
+        // Never build a zip from an empty selection (and never fall back
+        // to "everything").
+        if (staleZipNote) {
+          staleZipNote.textContent = "No files are selected, so there is nothing to download. Choose a folder and select at least one file.";
+          staleZipNote.classList.remove("hidden");
+        }
+        return;
+      }
       generateBtn.disabled = true;
       generateBtn.textContent = "Generating…";
 
@@ -1258,7 +1337,7 @@
               { path: s.path, content: s.file, binary: true, rawFile: true, unscannedReason: s.reason }
             ));
             pendingUnscannedFiles = freshSkipped.filter(notSkipped).map((s) => ({ path: s.path, reason: s.reason }));
-            pendingAllPaths = pendingReadable.map((f) => f.path);
+            pendingAllPaths = pendingReadable.map((f) => f.path).concat(pendingRawFilesForZip.map((f) => f.path));
             currentTree = buildFileTree(pendingAllPaths);
             treeIndex = indexFileTree(currentTree);
             usedFreshRead = true;
@@ -1283,7 +1362,7 @@
       const filteredReadable = filterFilesByCheckedPaths(pendingReadable, checkedPaths);
       const filteredRaw = filterFilesByCheckedPaths(pendingRawFilesForZip, checkedPaths);
       const filteredUnscanned = filterFilesByCheckedPaths(pendingUnscannedFiles, checkedPaths);
-      await scanReadableFiles(filteredReadable, filteredRaw, filteredUnscanned, { isRescan: true });
+      await scanReadableFiles(filteredReadable, filteredRaw, filteredUnscanned, scopeOptions({ isRescan: true }));
     });
   }
 
@@ -1298,8 +1377,11 @@
     pendingUnscannedFiles = [];
     pendingAllPaths = [];
     pendingSavedFilter = null;
+    pendingSavedMatch = null;
+    pendingRootName = null;
     currentTree = null;
     ignoredEntries = [];
+    renderPartialOutputNote(null, null);
     lastScanSource = null;
     lastScanHandle = null;
     scanAgainFallbackWarning = null;
