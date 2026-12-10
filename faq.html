@@ -261,6 +261,30 @@
       </div>
     </details>
 
+    <details class="faq-item" id="whole-folder-download">
+      <summary>Can I download the whole folder but only clean some files?</summary>
+      <div class="faq-answer">
+        <p>Yes, in the online scanner. By default the download contains
+        <strong>only the files you selected</strong>, sanitized - that
+        copy is the one that's safe to share. Next to "Generate sanitized
+        file" you can instead choose <em>Whole folder</em>: the files you
+        selected are scanned and sanitized as usual, and every other file
+        is copied into the zip <strong>unchanged</strong>. Folders like
+        <code>.git</code> and <code>node_modules</code> are still left
+        out.</p>
+        <p>This is for keeping a full working copy for yourself.
+        <strong>It is not safe to share</strong>: the unselected files were
+        never scanned, so any real password, key or token in them is still
+        there. To make that hard to miss, the scanner shows a red warning
+        listing the unselected config and code files, asks you to confirm
+        before generating, names the download
+        <code>PARTIALLY-sanitized-project.zip</code>, and puts a
+        <code>README-NOT-FULLY-SANITIZED.txt</code> at the top of the zip
+        that lists every file copied unchanged. The choice resets to
+        "Selected files only" on every scan and every visit.</p>
+      </div>
+    </details>
+
     <details class="faq-item" id="browser-support">
       <summary>Which browsers does the online scanner work in?</summary>
       <div class="faq-answer">
