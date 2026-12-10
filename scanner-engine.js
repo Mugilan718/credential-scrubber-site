@@ -858,6 +858,144 @@ function redactValuePatternsOnly(line, lineNo, filename, reportEntries, registry
   return modified;
 }
 
+// ---------------------------------------------------------------------
+// Hardcoded comparisons - WEBSITE-ONLY until mirrored into
+// rules_default.yaml in the app repo; copy these patterns exactly when
+// doing that.
+//
+// Deliberately NOT part of rules-data.js / SHARED_RULES / the FALLBACK_*
+// snapshot above: rules-data.js is regenerated from the app repo, and
+// replacing it must not delete these. Not affected by the rule editor's
+// overrides either.
+//
+// Each pattern matches a secret-looking name compared to a NON-EMPTY
+// string literal: `name == "x"` / `!=` (plus `===`/`!==` in JS/TS), an
+// index form (`sent['password'] == 'x'`, `map["token"] == "x"`), and in
+// Java/C# `name.equals("x")` / `"x".equals(name)` (Java also
+// equalsIgnoreCase). Group 1 (the only capturing group in each source) is
+// the literal's inner text. Only the strong keywords below are used -
+// never bare "key" or "auth".
+//
+// The name must also END with the strong keyword - see comparisonNameOk(),
+// which is part of the rule and must be mirrored along with the patterns:
+// the keyword starts on a camelCase-aware word boundary (same as the
+// code_patterns' check) and is the LAST segment of the name, optionally
+// followed by "Key"/"_key" (secretKey, apiKey, clientSecretKey). So
+// userPassword, db_password, apiToken, clientSecret, sent['password'] and
+// config["password"] count, while passwordHash, passwordField, tokenType,
+// token_type, tokenStatus and secretary don't, and a bare key (e.key,
+// keyName, key == 'x') never does. Measured on realistic fake projects,
+// "keyword anywhere in the name" flagged tokenType == 'Bearer'-style checks
+// constantly; requiring it to be the last segment removed that noise.
+// A name-first pattern only starts at the start of a word, and in JS/TS
+// `typeof name === "string"` is not a comparison against a secret.
+// Empty strings, placeholder-allowlist values, interpolation-only strings
+// (Dart '$x' / '${x}', JS `${x}`), comparisons against a non-literal, and
+// names without a strong keyword (status, type, e.key, mode) never match.
+// Known false positive: a name ending in a keyword that holds something
+// else, e.g. a validation message - errors.password === "tooShort".
+// ---------------------------------------------------------------------
+const COMPARISON_KEYWORDS = ["password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "credential"];
+const COMPARISON_CODE_PATTERNS = {
+  java: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*\"([^\"\\n]+)\"",
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*\\.\\s*equals(?:IgnoreCase)?\\s*\\(\\s*\"([^\"\\n]+)\"\\s*\\)",
+    "(?i)\"([^\"\\n]+)\"\\s*\\.\\s*equals(?:IgnoreCase)?\\s*\\(\\s*(?:\\w+\\.)*\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*\\)",
+  ],
+  python: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*[\"']((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')))[\"']",
+    "(?i)\\[\\s*[\"'][^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*[\"']\\s*\\]\\s*(?:==|!=)\\s*[\"']((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')))[\"']",
+  ],
+  javascript: [
+    "(?i)(?<!\\w)(?<!typeof )\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:===?|!==?)\\s*(?![`\"'](?:\\$\\{[^}\\n]*\\})+[`\"'])[`\"']((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')|(?<=`)[^`\\n]+(?=`)))[`\"']",
+    "(?i)\\[\\s*[\"'][^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*[\"']\\s*\\]\\s*(?:===?|!==?)\\s*(?![`\"'](?:\\$\\{[^}\\n]*\\})+[`\"'])[`\"']((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')|(?<=`)[^`\\n]+(?=`)))[`\"']",
+  ],
+  go: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*[\"`]((?:(?<=\")[^\"\\n]+(?=\")|(?<=`)[^`\\n]+(?=`)))[\"`]",
+    "(?i)\\[\\s*[\"'][^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*[\"']\\s*\\]\\s*(?:==|!=)\\s*[\"`]((?:(?<=\")[^\"\\n]+(?=\")|(?<=`)[^`\\n]+(?=`)))[\"`]",
+  ],
+  csharp: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*\"([^\"\\n]+)\"",
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*\\.\\s*equals\\s*\\(\\s*\"([^\"\\n]+)\"\\s*\\)",
+    "(?i)\"([^\"\\n]+)\"\\s*\\.\\s*equals\\s*\\(\\s*(?:\\w+\\.)*\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*\\)",
+    "(?i)\\[\\s*\"[^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*\"\\s*\\]\\s*(?:==|!=)\\s*\"([^\"\\n]+)\"",
+  ],
+  dart: [
+    "(?i)(?<!\\w)\\w*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)\\w*\\s*(?:==|!=)\\s*(?:r[\"']|[\"'](?!(?:\\$\\w+|\\$\\{[^}\\n]*\\})+[\"']))((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')))[\"']",
+    "(?i)\\[\\s*[\"'][^\"']*(?:password|passwd|pwd|secret|token|apikey|api_key|credential)[^\"']*[\"']\\s*\\]\\s*(?:==|!=)\\s*(?:r[\"']|[\"'](?!(?:\\$\\w+|\\$\\{[^}\\n]*\\})+[\"']))((?:(?<=\")[^\"\\n]+(?=\")|(?<=')[^'\\n]+(?=')))[\"']",
+  ],
+};
+const COMPARISON_KEYWORD_CATEGORY = {
+  password: "PASSWORD", passwd: "PASSWORD", pwd: "PASSWORD", secret: "GENERIC_SECRET",
+  token: "ACCESS_TOKEN", apikey: "API_KEY", api_key: "API_KEY", credential: "GENERIC_SECRET",
+};
+const COMPARISON_PATTERNS = Object.fromEntries(
+  Object.entries(COMPARISON_CODE_PATTERNS).map(([lang, sources]) => [lang, sources.map(compileCodePattern)])
+);
+
+// The comparison-name rule (see the block comment above): the keyword
+// ("kw" group) begins on a camelCase-aware boundary within the name
+// ("ident" group) and nothing follows it in the name except, optionally,
+// "Key"/"_key".
+const COMPARISON_NAME_SUFFIX = /^_?key$/i;
+function comparisonNameOk(m) {
+  const g = m.indices && m.indices.groups;
+  if (!g || !g.ident || !g.kw) return false;
+  const text = m.input;
+  const [identStart, identEnd] = g.ident;
+  const [kwStart, kwEnd] = g.kw;
+  const prevChar = kwStart > identStart ? text[kwStart - 1] : null;
+  if (!codeCharBoundaryOk(prevChar, text[kwStart])) return false;
+  const rest = text.slice(kwEnd, identEnd);
+  return rest === "" || COMPARISON_NAME_SUFFIX.test(rest);
+}
+
+// The literal of a comparison match: the one capturing group that isn't
+// one of boundCodePattern()'s ident/kw groups (which may come before OR
+// after it - "x".equals(name) has the literal first).
+function comparisonLiteral(m) {
+  const named = m.indices.groups || {};
+  const isNamed = (span) => Object.values(named).some((g) => g && span && g[0] === span[0] && g[1] === span[1]);
+  for (let i = 1; i < m.length; i++) {
+    if (m[i] !== undefined && !isNamed(m.indices[i])) return { value: m[i], start: m.indices[i][0] };
+  }
+  return null;
+}
+
+// Masks every comparison literal on one line (all matches of all patterns,
+// not just the first). Same report-entry shape as redactCodeLine()'s
+// code_patterns, under its own rule name so ignores key on it separately.
+function redactComparisonLiterals(line, lang, lineNo, filename, reportEntries, registry = null) {
+  const patterns = COMPARISON_PATTERNS[lang] || [];
+  const hits = [];
+  for (const pattern of patterns) {
+    const re = new RegExp(pattern.source, pattern.flags + "g");
+    let m;
+    while ((m = re.exec(line)) !== null) {
+      if (m[0].length === 0) { re.lastIndex++; continue; }
+      if (!comparisonNameOk(m)) continue;
+      const lit = comparisonLiteral(m);
+      if (!lit || lit.value.trim() === "" || alreadyRedactedText(lit.value, registry) || isPlaceholder(lit.value)) continue;
+      if (hits.some((h) => h.start === lit.start)) continue; // two patterns, same literal
+      const kw = (m.groups && m.groups.kw ? m.groups.kw : "").toLowerCase();
+      hits.push({ start: lit.start, value: lit.value, category: COMPARISON_KEYWORD_CATEGORY[kw] || DEFAULT_CATEGORY });
+    }
+  }
+  hits.sort((a, b) => a.start - b.start);
+  // Placeholders assigned left-to-right; replacements applied right-to-left
+  // so earlier offsets stay valid.
+  const replaced = hits.map((h) => ({ ...h, after: registry ? registry.getOrCreate(h.category, h.value) : MASK }));
+  let modified = line;
+  for (let i = replaced.length - 1; i >= 0; i--) {
+    const h = replaced[i];
+    modified = modified.slice(0, h.start) + h.after + modified.slice(h.start + h.value.length);
+  }
+  for (const h of replaced) {
+    reportEntries.push({ file: filename, line: lineNo, key: "code_literal", rule: "code_comparison_pattern", before: h.value, after: h.after });
+  }
+  return modified;
+}
+
 function redactCodeLine(line, lang, lineNo, filename, reportEntries, registry = null) {
   let modified = line;
   const patterns = CODE_PATTERNS[lang] || [];
@@ -884,6 +1022,8 @@ function redactCodeLine(line, lang, lineNo, filename, reportEntries, registry = 
       reportEntries.push({ file: filename, line: lineNo, key: "code_literal", rule: "code_variable_pattern", before: literalValue, after: replacement });
     }
   }
+
+  modified = redactComparisonLiterals(modified, lang, lineNo, filename, reportEntries, registry);
 
   for (const [name, pattern] of VALUE_PATTERNS) {
     const m = modified.match(pattern);
@@ -1815,6 +1955,7 @@ if (typeof module !== "undefined") {
     buildFileTree, indexFileTree, collectFilePaths,
     getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
     reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
+    COMPARISON_CODE_PATTERNS, COMPARISON_KEYWORDS, redactComparisonLiterals, comparisonNameOk,
     buildOutputFileList, buildNotFullySanitizedReadme, describeWholeFolderOutput,
     generateBlockReason, zipFileNameForMode,
     DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE, DEFAULT_DOWNLOAD_MODE, NOT_FULLY_SANITIZED_README,

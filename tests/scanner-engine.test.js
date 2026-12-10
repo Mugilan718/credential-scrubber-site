@@ -24,6 +24,7 @@ const {
   SKIP_DIRS, buildFileTree, indexFileTree, collectFilePaths,
   getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
   reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
+  COMPARISON_CODE_PATTERNS, COMPARISON_KEYWORDS,
   buildOutputFileList, buildNotFullySanitizedReadme, describeWholeFolderOutput,
   generateBlockReason, zipFileNameForMode,
   DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE, DEFAULT_DOWNLOAD_MODE, NOT_FULLY_SANITIZED_README,
@@ -2035,7 +2036,7 @@ function outputFixture() {
   const bigBytes = Buffer.alloc(2 * 1024 * 1024 + 100, 0x78);
   const scanned = scanFiles([
     { path: "proj/module-a/src/main/resources/application.properties", content: "spring.datasource.password=SuperSecret123!\n" },
-    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_---FAKEFAKEFAKE1234567890abcd"; }\n' },
+    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_----FAKEFAKEFAKE1234567890abcd"; }\n' },
     { path: "proj/module-a/src/main/resources/config.yml", content: "server:\n  port: 8080\n" },
   ]);
   const skipped = [
@@ -2282,6 +2283,151 @@ await test("collectFilesFromDirectoryHandle({ keepFile: true }) keeps the origin
   const { files } = await collectFilesFromDirectoryHandle(dir, { keepFile: true });
   assert.strictEqual(files[0].content, "hello");
   assert.ok(files[0].file && typeof files[0].file.text === "function");
+});
+
+// -----------------------------------------------------------------------
+// Hardcoded comparisons (website-only COMPARISON_CODE_PATTERNS)
+// -----------------------------------------------------------------------
+
+function cmpScan(path, line, options) {
+  const r = scanFiles([{ path, content: line }], options);
+  return { out: r.sanitizedFiles[0].content, entries: r.reportEntries.filter((e) => e.rule === "code_comparison_pattern"), all: r.reportEntries };
+}
+
+const CMP_MUST_MASK = [
+  // [file, line, fake secret] - one per form and language
+  ["A.java", 'if (password == "FakeJava-Pass1") {}', "FakeJava-Pass1"],
+  ["A.java", 'if (dbPassword != "FakeJava-Pass2") {}', "FakeJava-Pass2"],
+  ["A.java", 'if (password.equals("FakeJava-Pass3")) {}', "FakeJava-Pass3"],
+  ["A.java", 'if (pwd.equalsIgnoreCase("FakeJava-Pass4")) {}', "FakeJava-Pass4"],
+  ["A.java", 'if ("FakeJava-Pass5".equals(this.password)) {}', "FakeJava-Pass5"],
+  ["a.py", 'if password == "FakePy-Pass1":', "FakePy-Pass1"],
+  ["a.py", "if token != 'FakePy-Token2':", "FakePy-Token2"],
+  ["a.py", "if sent['password'] == 'NotARealPass-1':", "NotARealPass-1"],
+  ["a.ts", 'if (password === "FakeJs-Pass1") {}', "FakeJs-Pass1"],
+  ["a.ts", "if (apiToken !== 'FakeJs-Token2') {}", "FakeJs-Token2"],
+  ["a.js", "if (secret == `FakeJs-Secret3`) {}", "FakeJs-Secret3"],
+  ["a.js", 'if (config["password"] === "FakeJs-Pass4") {}', "FakeJs-Pass4"],
+  ["a.go", 'if token != "FakeGo-Token1" {}', "FakeGo-Token1"],
+  ["a.go", "if secret == `FakeGo-Secret2` {}", "FakeGo-Secret2"],
+  ["a.go", 'if m["token"] == "FakeGo-Token3" {}', "FakeGo-Token3"],
+  ["A.cs", 'if (password == "FakeCs-Pass1") {}', "FakeCs-Pass1"],
+  ["A.cs", 'if (password.Equals("FakeCs-Pass2")) {}', "FakeCs-Pass2"],
+  ["A.cs", 'if ("FakeCs-Key3".Equals(apiKey)) {}', "FakeCs-Key3"],
+  ["A.cs", 'if (settings["password"] != "FakeCs-Pass4") {}', "FakeCs-Pass4"],
+  ["a.dart", "if (password == 'FakeDart-Pass1') {}", "FakeDart-Pass1"],
+  ["a.dart", "if (sent['password'] == 'FakeDart-Pass2') {}", "FakeDart-Pass2"],
+  ["a.dart", "if (token != r'FakeDart-Token3') {}", "FakeDart-Token3"],
+];
+for (const [file, line, secret] of CMP_MUST_MASK) {
+  await test(`comparison: masked - ${file}: ${line}`, () => {
+    const { out, entries } = cmpScan(file, line);
+    assert.strictEqual(entries.length, 1, JSON.stringify(entries));
+    assert.strictEqual(entries[0].before, secret);
+    assert.strictEqual(entries[0].key, "code_literal");
+    assert.ok(!out.includes(secret));
+    assert.strictEqual(out, line.replace(secret, MASK));
+  });
+}
+
+const CMP_NAMES_MATCH = ["userPassword", "db_password", "apiToken", "clientSecret", "secretKey", "apiKey", "api_key", "clientSecretKey", "passwd", "credential", "DB_PASSWORD"];
+for (const name of CMP_NAMES_MATCH) {
+  await test(`comparison: name ending in a strong keyword (or keyword + Key) matches - ${name}`, () => {
+    assert.strictEqual(cmpScan("a.ts", `if (${name} === "Fake-Value-123") {}`).entries.length, 1);
+  });
+}
+for (const line of ["if (sent['password'] == 'Fake-Value-123') {}", 'if (config["password"] == "Fake-Value-123") {}']) {
+  await test(`comparison: index form matches - ${line}`, () => {
+    assert.strictEqual(cmpScan("a.dart", line).entries.length, 1);
+  });
+}
+
+const CMP_MUST_NOT_MATCH = [
+  ["a.py", "if status == 'active':"],
+  ["a.ts", "if (e.key === 'Enter') {}"],
+  ["a.py", "if password == '':"],
+  ["a.ts", 'if (password === "") {}'],
+  ["a.ts", "if (type == 'password') {}"],
+  ["a.ts", "if (passwordHash == 'Fake-Value-123') {}"],
+  ["a.ts", "if (passwordField == 'Fake-Value-123') {}"],
+  ["a.ts", "if (tokenType == 'Bearer') {}"],
+  ["a.py", "if token_type == 'Bearer':"],
+  ["a.ts", "if (tokenStatus === 'expired') {}"],
+  ["a.ts", "if (secretary == 'Fake-Value-123') {}"],
+  ["a.ts", "if (key == 'Fake-Value-123') {}"],
+  ["a.ts", "if (keyName === 'Fake-Value-123') {}"],
+  ["a.ts", "if (authHeader === 'Fake-Value-123') {}"],
+  ["a.ts", 'if (typeof resetToken !== "string") {}'],
+  ["a.ts", "if (token === `${other}`) {}"],
+  ["a.dart", "if (token == '$password') {}"],
+  ["a.dart", "if (token == '${a.b}') {}"],
+  ["a.py", "if password == other_password:"],
+  ["A.java", "if (password == null) {}"],
+  ["A.java", 'if (grantType.equals("password")) {}'],
+  ["a.py", "if sent['password_hash'] == 'Fake-Value-123':"],
+  ["a.py", "if password == 'changeme':"], // placeholder allowlist
+];
+for (const [file, line] of CMP_MUST_NOT_MATCH) {
+  await test(`comparison: NOT matched - ${file}: ${line}`, () => {
+    const { out, entries } = cmpScan(file, line);
+    assert.deepStrictEqual(entries, []);
+    assert.strictEqual(out, line);
+  });
+}
+
+await test("comparison: every comparison on a line is masked, not just the first", () => {
+  const { out, entries } = cmpScan("a.ts", 'if (password === "Fake-One-111" || password === "Fake-Two-222") {}');
+  assert.deepStrictEqual(entries.map((e) => e.before), ["Fake-One-111", "Fake-Two-222"]);
+  assert.strictEqual(out, `if (password === "${MASK}" || password === "${MASK}") {}`);
+});
+
+await test("comparison: placeholder mode gives typed, stable placeholders", () => {
+  const content = [
+    'if (password == "Fake-Pass-111") {}',
+    'if (adminPassword == "Fake-Pass-111") {}',
+    'if (apiToken == "Fake-Token-222") {}',
+  ].join("\n");
+  const r = scanFiles([{ path: "a.ts", content }], { placeholderMode: true });
+  const lines = r.sanitizedFiles[0].content.split("\n");
+  assert.strictEqual(lines[0], 'if (password == "<PASSWORD_1>") {}');
+  assert.strictEqual(lines[1], 'if (adminPassword == "<PASSWORD_1>") {}');
+  assert.strictEqual(lines[2], 'if (apiToken == "<ACCESS_TOKEN_1>") {}');
+});
+
+await test("comparison: an ignored comparison finding is suppressed and its value restored", async () => {
+  const line = 'if (password == "Fake-Pass-333") {}';
+  const scan = scanFiles([{ path: "a.ts", content: line }]);
+  const ignoreMap = { [ignoreKeyFor("a.ts", "code_literal", "code_comparison_pattern")]: await hashValue("Fake-Pass-333") };
+  const result = await applyIgnores(scan, ignoreMap);
+  assert.strictEqual(result.reportEntries.length, 0);
+  assert.strictEqual(result.sanitizedFiles[0].content, line);
+  const reapplied = reapplyRedaction(result.sanitizedFiles, result.restoredEntries[0]);
+  assert.strictEqual(reapplied[0].content, `if (password == "${MASK}") {}`);
+});
+
+await test("comparison: the sanitized file goes into the zip list masked", () => {
+  const scan = scanFiles([{ path: "a.ts", content: 'if (password === "Fake-Pass-444") {}' }]);
+  const out = buildOutputFileList(scan.sanitizedFiles, [], new Set(["a.ts"]));
+  assert.ok(!out[0].content.includes("Fake-Pass-444"));
+});
+
+await test("comparison patterns are NOT stored in rules-data.js (replacing it can't delete them)", () => {
+  const rules = require(path.join(__dirname, "..", "rules-data.js"));
+  const ruleSources = JSON.stringify(rules);
+  for (const sources of Object.values(COMPARISON_CODE_PATTERNS)) {
+    for (const src of sources) assert.ok(!ruleSources.includes(JSON.stringify(src).slice(1, -1)), src);
+  }
+  for (const sources of Object.values(rules.code_patterns)) {
+    for (const src of sources) assert.ok(!/==|equals/i.test(src), src);
+  }
+  assert.ok(Object.keys(COMPARISON_CODE_PATTERNS).length === 6);
+});
+
+await test("comparison keywords are the strong ones only - never bare key or auth", () => {
+  assert.deepStrictEqual(COMPARISON_KEYWORDS, ["password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "credential"]);
+  for (const sources of Object.values(COMPARISON_CODE_PATTERNS)) {
+    for (const src of sources) assert.ok(!/\|(?:key|auth)[|)]/.test(src), src);
+  }
 });
 
 // -----------------------------------------------------------------------
