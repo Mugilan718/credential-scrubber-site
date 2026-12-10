@@ -178,6 +178,37 @@
         <code>+</code>-operator style. <strong>Not covered:</strong> a
         JavaScript/TypeScript template literal that spans multiple
         lines.</p>
+        <p><strong>Hardcoded comparisons</strong> - <strong>online
+        scanner only for now; the Windows desktop app does not have this
+        yet.</strong> In Java, Python, JavaScript/TypeScript, Go, C#, and
+        Dart, a string literal compared to a secret-looking name is
+        masked: <code>if (password == "...")</code> and
+        <code>!=</code> (plus <code>===</code>/<code>!==</code> in
+        JavaScript/TypeScript), index forms like
+        <code>sent['password'] == '...'</code> and
+        <code>config["token"] == "..."</code>, and in Java/C#
+        <code>password.equals("...")</code> or
+        <code>"...".equals(password)</code> (Java also
+        <code>equalsIgnoreCase</code>). Only the strong words
+        <code>password</code>, <code>passwd</code>, <code>pwd</code>,
+        <code>secret</code>, <code>token</code>, <code>apikey</code>,
+        <code>api_key</code>, and <code>credential</code> count, and only
+        when the name <em>ends</em> with one of them, optionally followed
+        by <code>Key</code> (so <code>userPassword</code>,
+        <code>db_password</code>, <code>apiToken</code>,
+        <code>clientSecret</code>, and <code>secretKey</code> match).
+        Deliberately <strong>not</strong> matched: names where the word
+        is followed by something else, like <code>passwordHash</code>,
+        <code>passwordField</code>, <code>tokenType</code>, or
+        <code>tokenStatus</code>; a bare <code>key</code> or
+        <code>auth</code> (so <code>e.key === 'Enter'</code> is left
+        alone); empty strings; comparisons against another variable; and
+        interpolation-only strings. Known false positive: a name ending in
+        <code>password</code> that holds something else, such as a
+        validation message - <code>errors.password === "tooShort"</code>
+        is masked. A password written inside a sentence or other free
+        text (a comment, a log message, a README) can't be detected this
+        way.</p>
         <p>In any of these languages, a constant whose name looks like a
         secret (for example <code>tokenType</code> or
         <code>apiKeyHeader</code>) is masked even when its value isn't
