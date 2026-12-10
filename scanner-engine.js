@@ -1436,23 +1436,121 @@ function matchSavedSelection(currentPaths, savedAllPaths, savedCheckedPaths, opt
   return { checkedPaths, matchedCount: matchedSaved.size, savedCount: new Set(savedAllPaths).size };
 }
 
+// ---------------------------------------------------------------------
+// Download modes. "selected" (Option A, the default) zips only the
+// selected files, sanitized - safe to share. "whole" (Option B) zips the
+// whole folder: selected files sanitized, every other file copied
+// UNCHANGED, plus a README-NOT-FULLY-SANITIZED.txt at the zip root naming
+// each unchanged file - NOT safe to share. Never persisted anywhere.
+// ---------------------------------------------------------------------
+const DOWNLOAD_MODE_SELECTED = "selected";
+const DOWNLOAD_MODE_WHOLE = "whole";
+const DEFAULT_DOWNLOAD_MODE = DOWNLOAD_MODE_SELECTED;
+const NOT_FULLY_SANITIZED_README = "README-NOT-FULLY-SANITIZED.txt";
+
+function isUnderSkipDir(path) {
+  return path.split("/").some((seg) => SKIP_DIRS.has(seg));
+}
+
+/** Zip file name for a download mode. */
+function zipFileNameForMode(mode) {
+  return mode === DOWNLOAD_MODE_WHOLE ? "PARTIALLY-sanitized-project.zip" : "sanitized-project.zip";
+}
+
+/** The README text placed at the root of a whole-folder (Option B) zip. */
+function buildNotFullySanitizedReadme(unchangedPaths) {
+  const n = unchangedPaths.length;
+  return [
+    "WARNING: THIS DOWNLOAD IS NOT FULLY SANITIZED. DO NOT SHARE IT.",
+    "",
+    "Only the files you selected were scanned and sanitized. The " + n + " file" + (n === 1 ? "" : "s"),
+    "listed below " + (n === 1 ? "was" : "were") + " copied unchanged and may contain real secrets",
+    "(passwords, API keys, tokens). This copy is for your own use only.",
+    "",
+    "Files copied unchanged (" + n + "):",
+    ...unchangedPaths.map((p) => "  " + p),
+    "",
+  ].join("\n");
+}
+
 /**
- * Exactly what goes into the generated zip: the scanned (sanitized)
- * files plus the binary/oversized files that skipped scanning, each kept
- * ONLY if its path is in `checkedPaths`. A skipped file without content
- * (its File object couldn't be read) is left out. Never falls back to
- * "everything": a missing or empty `checkedPaths` yields []. Pure -
- * entries are passed through as-is (skipped files stay byte-identical).
+ * Counts and lists behind the Option B warning. `readablePaths` are the
+ * folder's text files, `skippedPaths` its binary/oversized ones (SKIP_DIRS
+ * paths are ignored). Returns { sanitizedCount, unchangedCount,
+ * unchangedSkippedCount, unchangedPaths, riskyUnchangedPaths } - the
+ * risky list is the unselected files the scanner would normally check
+ * (config and code files - classifyFile() recognizes them).
  */
-function buildOutputFileList(sanitizedFiles, skippedFiles, checkedPaths) {
+function describeWholeFolderOutput(readablePaths, skippedPaths, checkedPaths) {
+  const checked = checkedPaths || new Set();
+  const readable = readablePaths.filter((p) => !isUnderSkipDir(p));
+  const skipped = skippedPaths.filter((p) => !isUnderSkipDir(p));
+  const unchangedReadable = readable.filter((p) => !checked.has(p));
+  const unchangedSkipped = skipped.filter((p) => !checked.has(p));
+  return {
+    sanitizedCount: readable.length - unchangedReadable.length,
+    unchangedCount: unchangedReadable.length + unchangedSkipped.length,
+    unchangedSkippedCount: unchangedSkipped.length,
+    unchangedPaths: unchangedReadable.concat(unchangedSkipped).sort(),
+    riskyUnchangedPaths: unchangedReadable.filter((p) => classifyFile(p) !== null).sort(),
+  };
+}
+
+/** Why Generate is blocked right now, or null if it isn't. */
+function generateBlockReason(mode, confirmed, outputCount) {
+  if (!outputCount) return "empty-selection";
+  if (mode === DOWNLOAD_MODE_WHOLE && !confirmed) return "needs-confirmation";
+  return null;
+}
+
+/**
+ * Exactly what goes into the generated zip. Pure; entries are passed
+ * through as-is (skipped and unchanged files stay byte-identical).
+ *
+ *  - mode "selected" (default): the scanned (sanitized) files plus the
+ *    binary/oversized files that skipped scanning, each kept ONLY if its
+ *    path is in `checkedPaths`.
+ *  - mode "whole": the same, plus every UNSELECTED file copied unchanged -
+ *    `originalFiles` (the folder's readable files as read: {path,
+ *    content, file?}; `file`, the original File, is preferred so the copy
+ *    is byte-identical) and unselected `skippedFiles` - plus a
+ *    README-NOT-FULLY-SANITIZED.txt entry (readme: true) listing them.
+ *
+ * Both modes: a skipped file without content (its File couldn't be read)
+ * is left out; paths under SKIP_DIRS never appear; the first entry for a
+ * path wins; and a missing or empty `checkedPaths` yields [] - never a
+ * full copy of the folder.
+ */
+function buildOutputFileList(sanitizedFiles, skippedFiles, checkedPaths, mode = DEFAULT_DOWNLOAD_MODE, originalFiles = []) {
   if (!checkedPaths || checkedPaths.size === 0) return [];
   const out = [];
+  const seen = new Set();
+  const add = (entry) => {
+    if (seen.has(entry.path) || isUnderSkipDir(entry.path)) return false;
+    seen.add(entry.path);
+    out.push(entry);
+    return true;
+  };
   for (const f of sanitizedFiles || []) {
-    if (checkedPaths.has(f.path)) out.push(f);
+    if (checkedPaths.has(f.path)) add(f);
   }
   for (const f of skippedFiles || []) {
-    if (checkedPaths.has(f.path) && f.content != null) out.push(f);
+    if (checkedPaths.has(f.path) && f.content != null) add(f);
   }
+  if (mode !== DOWNLOAD_MODE_WHOLE) return out;
+
+  const unchangedPaths = [];
+  for (const f of originalFiles || []) {
+    if (checkedPaths.has(f.path)) continue;
+    const content = f.file != null ? f.file : f.content;
+    if (content != null && add({ path: f.path, content, unchanged: true })) unchangedPaths.push(f.path);
+  }
+  for (const f of skippedFiles || []) {
+    if (checkedPaths.has(f.path) || f.content == null) continue;
+    if (add({ ...f, unchanged: true })) unchangedPaths.push(f.path);
+  }
+  unchangedPaths.sort();
+  out.push({ path: NOT_FULLY_SANITIZED_README, content: buildNotFullySanitizedReadme(unchangedPaths), readme: true });
   return out;
 }
 
@@ -1510,7 +1608,9 @@ async function collectFilesFromDirectoryHandle(dirHandle, options = {}) {
             continue;
           }
           const content = await file.text();
-          files.push({ path: entryPath, content });
+          // options.keepFile: also keep the original File, so a caller can
+          // copy it byte-identically (whole-folder download mode).
+          files.push(options.keepFile ? { path: entryPath, content, file } : { path: entryPath, content });
         } catch (e) {
           skipped.push({ path: entryPath, reason: "binary" });
         }
@@ -1715,7 +1815,9 @@ if (typeof module !== "undefined") {
     buildFileTree, indexFileTree, collectFilePaths,
     getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
     reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
-    buildOutputFileList,
+    buildOutputFileList, buildNotFullySanitizedReadme, describeWholeFolderOutput,
+    generateBlockReason, zipFileNameForMode,
+    DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE, DEFAULT_DOWNLOAD_MODE, NOT_FULLY_SANITIZED_README,
     getBaseRuleSnapshot,
   };
 }

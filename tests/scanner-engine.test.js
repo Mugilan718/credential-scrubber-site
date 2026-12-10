@@ -24,7 +24,9 @@ const {
   SKIP_DIRS, buildFileTree, indexFileTree, collectFilePaths,
   getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
   reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
-  buildOutputFileList,
+  buildOutputFileList, buildNotFullySanitizedReadme, describeWholeFolderOutput,
+  generateBlockReason, zipFileNameForMode,
+  DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE, DEFAULT_DOWNLOAD_MODE, NOT_FULLY_SANITIZED_README,
 } = require(path.join(__dirname, "..", "scanner-engine.js"));
 const { buildFakeDirectory } = require(path.join(__dirname, "fake-fs-access.js"));
 
@@ -2033,7 +2035,7 @@ function outputFixture() {
   const bigBytes = Buffer.alloc(2 * 1024 * 1024 + 100, 0x78);
   const scanned = scanFiles([
     { path: "proj/module-a/src/main/resources/application.properties", content: "spring.datasource.password=SuperSecret123!\n" },
-    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_-FAKEFAKEFAKE1234567890abcd"; }\n' },
+    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_--FAKEFAKEFAKE1234567890abcd"; }\n' },
     { path: "proj/module-a/src/main/resources/config.yml", content: "server:\n  port: 8080\n" },
   ]);
   const skipped = [
@@ -2160,6 +2162,126 @@ await test("matchSavedSelection: partial match reports X of Y saved items matche
   assert.strictEqual(match.savedCount, 3);
   // matched+checked kept, matched+unchecked dropped, new files default checked
   assert.deepStrictEqual([...match.checkedPaths].sort(), WITH_ROOT.filter((p) => !p.endsWith("big.log")).sort());
+});
+
+// -----------------------------------------------------------------------
+// Download modes - Option A (selected only) vs Option B (whole folder)
+// -----------------------------------------------------------------------
+
+function modeFixture() {
+  const props = "proj/module-a/src/main/resources/application.properties";
+  const originals = [
+    { path: props, content: "spring.datasource.password=SuperSecret123!\n" },
+    { path: "proj/module-a/src/main/java/App.java", content: 'class App { String password = "JavaSecret456!"; }\n' },
+    { path: "proj/module-a/src/main/resources/config.yml", content: "server:\r\n  port: 8080\r\n" },
+    { path: "proj/node_modules/lib/index.js", content: 'const password = "nm";\n' },
+  ];
+  const skipped = [
+    { path: "proj/module-a/logo.png", content: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]), binary: true, rawFile: true, unscannedReason: "binary" },
+    { path: "proj/module-a/big.log", content: Buffer.alloc(2 * 1024 * 1024 + 100, 0x78), binary: true, rawFile: true, unscannedReason: "oversize" },
+    { path: "proj/node_modules/lib/pic.png", content: Buffer.from([1, 2, 3]), binary: true, rawFile: true, unscannedReason: "binary" },
+  ];
+  const checked = new Set([props]);
+  const scanned = scanFiles(originals.filter((f) => checked.has(f.path)));
+  return { props, originals, skipped, checked, scanned };
+}
+
+await test("download modes: the default is Option A (selected files only), and omitting the mode means A", () => {
+  assert.strictEqual(DEFAULT_DOWNLOAD_MODE, DOWNLOAD_MODE_SELECTED);
+  const { scanned, skipped, checked, originals } = modeFixture();
+  const implicit = buildOutputFileList(scanned.sanitizedFiles, skipped, checked);
+  const explicit = buildOutputFileList(scanned.sanitizedFiles, skipped, checked, DEFAULT_DOWNLOAD_MODE, originals);
+  assert.deepStrictEqual(implicit.map((f) => f.path), explicit.map((f) => f.path));
+});
+
+await test("mode A: one selected file gives exactly one entry, sanitized, and no README", () => {
+  const { props, scanned, skipped, checked, originals } = modeFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, checked, DOWNLOAD_MODE_SELECTED, originals);
+  assert.deepStrictEqual(out.map((f) => f.path), [props]);
+  assert.ok(!out[0].content.includes("SuperSecret123!"));
+  assert.ok(!out.some((f) => f.path === NOT_FULLY_SANITIZED_README));
+});
+
+await test("mode B: one selected file gives every non-SKIP_DIRS file - selected sanitized, the rest byte-identical - plus the README", () => {
+  const { props, scanned, skipped, checked, originals } = modeFixture();
+  const out = buildOutputFileList(scanned.sanitizedFiles, skipped, checked, DOWNLOAD_MODE_WHOLE, originals);
+  const unchanged = [
+    "proj/module-a/big.log", "proj/module-a/logo.png",
+    "proj/module-a/src/main/java/App.java", "proj/module-a/src/main/resources/config.yml",
+  ];
+  assert.deepStrictEqual(out.map((f) => f.path).sort(), [NOT_FULLY_SANITIZED_README, props, ...unchanged].sort());
+  assert.ok(!out.find((f) => f.path === props).content.includes("SuperSecret123!"));
+  for (const p of unchanged) {
+    const input = originals.find((f) => f.path === p) || skipped.find((f) => f.path === p);
+    const entry = out.find((f) => f.path === p);
+    assert.strictEqual(entry.content, input.content, p + " must be passed through untouched");
+    assert.strictEqual(entry.unchanged, true);
+  }
+  assert.ok(out.find((f) => f.path.endsWith("App.java")).content.includes("JavaSecret456!"));
+  const readme = out.find((f) => f.path === NOT_FULLY_SANITIZED_README).content;
+  assert.ok(readme.includes("DO NOT SHARE"));
+  const listed = readme.split("\n").filter((l) => l.startsWith("  ")).map((l) => l.trim());
+  assert.deepStrictEqual(listed, unchanged.slice().sort());
+});
+
+await test("mode B: the original File (when kept) is preferred over the decoded text, for a byte-identical copy", () => {
+  const fileObj = { fake: "File" };
+  const out = buildOutputFileList([], [], new Set(["a.txt"]), DOWNLOAD_MODE_WHOLE,
+    [{ path: "a.txt", content: "sel" }, { path: "b.txt", content: "decoded", file: fileObj }]);
+  assert.strictEqual(out.find((f) => f.path === "b.txt").content, fileObj);
+});
+
+await test("download modes: SKIP_DIRS paths are excluded in BOTH modes, even if handed in", () => {
+  const { skipped, checked, originals } = modeFixture();
+  const sanitized = [{ path: "proj/node_modules/lib/index.js", content: "x" }, { path: "proj/.git/config", content: "x" }];
+  const all = new Set([...checked, "proj/node_modules/lib/index.js", "proj/.git/config", "proj/node_modules/lib/pic.png"]);
+  for (const mode of [DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE]) {
+    const out = buildOutputFileList(sanitized, skipped, all, mode, originals);
+    assert.ok(!out.some((f) => isUnderSkip(f.path)), mode + ": " + out.map((f) => f.path).join(", "));
+  }
+  function isUnderSkip(p) { return p.split("/").some((seg) => SKIP_DIRS.has(seg)); }
+});
+
+await test("download modes: an empty selection never produces a zip - not in A, and not a full unsanitized copy in B", () => {
+  const { scanned, skipped, originals } = modeFixture();
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(), DOWNLOAD_MODE_SELECTED, originals), []);
+  assert.deepStrictEqual(buildOutputFileList(scanned.sanitizedFiles, skipped, new Set(), DOWNLOAD_MODE_WHOLE, originals), []);
+});
+
+await test("generateBlockReason: mode B is blocked until confirmed; A never needs confirmation; empty selection always blocked", () => {
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_WHOLE, false, 1), "needs-confirmation");
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_WHOLE, true, 1), null);
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_SELECTED, false, 1), null);
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_SELECTED, false, 0), "empty-selection");
+  assert.strictEqual(generateBlockReason(DOWNLOAD_MODE_WHOLE, true, 0), "empty-selection");
+});
+
+await test("zipFileNameForMode: PARTIALLY-sanitized-project.zip for B, sanitized-project.zip for A", () => {
+  assert.strictEqual(zipFileNameForMode(DOWNLOAD_MODE_WHOLE), "PARTIALLY-sanitized-project.zip");
+  assert.strictEqual(zipFileNameForMode(DOWNLOAD_MODE_SELECTED), "sanitized-project.zip");
+});
+
+await test("describeWholeFolderOutput: counts and the risky (config/code) unselected list", () => {
+  const { originals, skipped, checked } = modeFixture();
+  const info = describeWholeFolderOutput(originals.map((f) => f.path), skipped.map((f) => f.path), checked);
+  assert.strictEqual(info.sanitizedCount, 1);
+  assert.strictEqual(info.unchangedCount, 4);
+  assert.strictEqual(info.unchangedSkippedCount, 2);
+  assert.deepStrictEqual(info.riskyUnchangedPaths, ["proj/module-a/src/main/java/App.java", "proj/module-a/src/main/resources/config.yml"]);
+});
+
+await test("buildNotFullySanitizedReadme: states the warning and lists every unchanged file", () => {
+  const text = buildNotFullySanitizedReadme(["a.env", "b/c.yml"]);
+  assert.ok(text.includes("NOT FULLY SANITIZED"));
+  assert.ok(text.includes("may contain real secrets"));
+  assert.ok(text.includes("\n  a.env\n  b/c.yml\n"));
+});
+
+await test("collectFilesFromDirectoryHandle({ keepFile: true }) keeps the original File alongside the text", async () => {
+  const dir = buildFakeDirectory({ "a.txt": "hello" });
+  const { files } = await collectFilesFromDirectoryHandle(dir, { keepFile: true });
+  assert.strictEqual(files[0].content, "hello");
+  assert.ok(files[0].file && typeof files[0].file.text === "function");
 });
 
 // -----------------------------------------------------------------------

@@ -239,6 +239,31 @@
       <button class="btn-ghost" id="startOverBtn">Choose different folder</button>
     </div>
 
+    <fieldset class="download-mode" id="downloadModeGroup">
+      <legend>What should the download contain?</legend>
+      <label class="download-mode-option">
+        <input type="radio" name="downloadMode" value="selected" id="downloadModeSelected" checked autocomplete="off" />
+        <span>Selected files only (recommended, safe to share)</span>
+      </label>
+      <label class="download-mode-option">
+        <input type="radio" name="downloadMode" value="whole" id="downloadModeWhole" autocomplete="off" />
+        <span>Whole folder: selected files sanitized, all other files copied unchanged (NOT safe to share)</span>
+      </label>
+    </fieldset>
+
+    <div id="wholeFolderWarning" class="whole-folder-warning hidden" role="alert">
+      <p class="whole-folder-warning-title"><svg class="icon icon-md"><use href="#icon-alert"/></svg> <span id="wholeFolderWarningText"></span></p>
+      <ul id="wholeFolderCounts" class="whole-folder-counts"></ul>
+      <details id="wholeFolderRiskyDetails" class="whole-folder-risky">
+        <summary id="wholeFolderRiskySummary"></summary>
+        <ul id="wholeFolderRiskyList"></ul>
+      </details>
+      <label class="whole-folder-confirm">
+        <input type="checkbox" id="wholeFolderConfirm" autocomplete="off" />
+        <span>I understand the other files are not scanned and may contain real secrets.</span>
+      </label>
+    </div>
+
     <p id="partialOutputNote" class="ignore-note partial-output-note hidden" role="status"></p>
 
     <details id="unscannedFilesNotice" class="unscanned-files-notice hidden">

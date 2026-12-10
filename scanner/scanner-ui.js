@@ -19,6 +19,14 @@
   // Stored on saved folder-filter records whose paths are selection keys
   // (root folder name stripped); records without it predate that.
   const SELECTION_KEY_FORMAT = "root-stripped";
+  const downloadModeInputs = Array.from(document.querySelectorAll('input[name="downloadMode"]'));
+  const wholeFolderWarning = document.getElementById("wholeFolderWarning");
+  const wholeFolderWarningText = document.getElementById("wholeFolderWarningText");
+  const wholeFolderCounts = document.getElementById("wholeFolderCounts");
+  const wholeFolderRiskyDetails = document.getElementById("wholeFolderRiskyDetails");
+  const wholeFolderRiskySummary = document.getElementById("wholeFolderRiskySummary");
+  const wholeFolderRiskyList = document.getElementById("wholeFolderRiskyList");
+  const wholeFolderConfirm = document.getElementById("wholeFolderConfirm");
   const scanAgainBtn = document.getElementById("scanAgainBtn");
   const scanAgainSourceNote = document.getElementById("scanAgainSourceNote");
   const startOverBtn = document.getElementById("startOverBtn");
@@ -64,6 +72,19 @@
   const fsAccessSupported = typeof window.showDirectoryPicker === "function";
 
   let lastSanitizedFiles = [];
+  // The whole folder behind the current results (all readable files as
+  // read, all binary/oversized ones) and the selection scope - what the
+  // "whole folder" download mode (Option B) needs on top of
+  // lastSanitizedFiles. Plus the selected/total counts for the notes.
+  let lastAllReadable = [];
+  let lastAllRaw = [];
+  let lastScope = new Set();
+  let lastSelectedCount = null;
+  let lastTotalCount = null;
+  // Download mode for the NEXT generated zip - "selected" (Option A) by
+  // default on every page load and every scan; never persisted anywhere.
+  let downloadMode = DEFAULT_DOWNLOAD_MODE;
+  let generatedZipName = zipFileNameForMode(DEFAULT_DOWNLOAD_MODE);
   let lastReportEntries = [];
   let lastFilesScanned = 0;
   // Every file copied through (or, for the directory-handle read path,
@@ -310,7 +331,7 @@
       }
       try {
         const content = await readFileAsText(file);
-        readable.push({ path: relPath, content });
+        readable.push({ path: relPath, content, file }); // `file` kept for byte-identical whole-folder copies
       } catch (e) {
         // Unreadable - skip silently, same as an oversized/binary file.
       }
@@ -580,7 +601,10 @@
    */
   function scopeOptions(extra = {}) {
     const selected = pendingAllPaths.filter((p) => checkedPaths.has(p));
-    return { checkedPaths: new Set(selected), selectedCount: selected.length, totalCount: pendingAllPaths.length, ...extra };
+    return {
+      checkedPaths: new Set(selected), selectedCount: selected.length, totalCount: pendingAllPaths.length,
+      allReadable: pendingReadable, allRaw: pendingRawFilesForZip, ...extra,
+    };
   }
 
   /**
@@ -595,7 +619,7 @@
    * scanFiles()'s narrower isLikelyTextFile() still treats as binary) into
    * one list for the "N files were copied without being checked" notice.
    */
-  async function scanReadableFiles(readable, rawFilesForZip, unscannedFiles = [], { isRescan = false, checkedPaths: scope = null, selectedCount = null, totalCount = null } = {}) {
+  async function scanReadableFiles(readable, rawFilesForZip, unscannedFiles = [], { isRescan = false, checkedPaths: scope = null, selectedCount = null, totalCount = null, allReadable = null, allRaw = null } = {}) {
     // Without an explicit scope (e.g. the no-tree fallback), the files
     // handed in ARE the selection - callers have already filtered them.
     if (!scope) scope = new Set(readable.map((f) => f.path).concat((rawFilesForZip || []).map((f) => f.path)));
@@ -642,11 +666,19 @@
 
     // Only selected files ever reach the zip - see buildOutputFileList().
     lastSanitizedFiles = buildOutputFileList(scanResult.sanitizedFiles, rawFilesForZip, scope);
+    lastAllReadable = allReadable || readable;
+    lastAllRaw = allRaw || rawFilesForZip || [];
+    lastScope = scope;
+    // Every scan starts back on the safe default - the choice never
+    // carries over from one scan to the next.
+    setDownloadMode(DEFAULT_DOWNLOAD_MODE);
     lastReportEntries = scanResult.reportEntries;
     lastFilesScanned = readable.length;
     lastUnscannedFiles = (unscannedFiles || []).concat(scanResult.unscannedFiles || []).filter((f) => scope.has(f.path));
     renderUnscannedFilesNotice(lastUnscannedFiles);
-    renderPartialOutputNote(selectedCount, totalCount);
+    lastSelectedCount = selectedCount;
+    lastTotalCount = totalCount;
+    renderDownloadModeUI();
     // Reflects everything actually suppressed/restored in THIS pass -
     // whether ignored earlier this session or persisted from a previous
     // one - rather than being wiped on every scan regardless of whether
@@ -679,6 +711,7 @@
   function updateGenerateDownloadUI() {
     if (generateBtn) {
       generateBtn.textContent = zipEverGenerated ? "Regenerate sanitized file" : "Generate sanitized file";
+      generateBtn.disabled = currentGenerateBlockReason() === "needs-confirmation";
     }
     if (downloadGeneratedBtn) {
       if (generatedZipUrl && !zipStale) {
@@ -689,12 +722,52 @@
     }
     if (staleZipNote) {
       if (zipStale) {
-        staleZipNote.textContent = 'Your changes since the last generated file (an ignore, a restore, or a re-scan) mean it\'s now out of date — click "Generate sanitized file" again before downloading.';
+        staleZipNote.textContent = 'Your changes since the last generated file (an ignore, a restore, a re-scan, or a download-mode change) mean it\'s now out of date — click "Generate sanitized file" again before downloading.';
         staleZipNote.classList.remove("hidden");
       } else {
         staleZipNote.classList.add("hidden");
       }
     }
+  }
+
+  /** The zip entries for the current results in the current download mode. */
+  function currentOutputFiles() {
+    if (downloadMode !== DOWNLOAD_MODE_WHOLE) return lastSanitizedFiles;
+    return buildOutputFileList(lastSanitizedFiles, lastAllRaw, lastScope, DOWNLOAD_MODE_WHOLE, lastAllReadable);
+  }
+
+  function currentGenerateBlockReason() {
+    return generateBlockReason(downloadMode, !!(wholeFolderConfirm && wholeFolderConfirm.checked), lastSanitizedFiles.length);
+  }
+
+  /** Selects `mode` (radio buttons included) without touching the generated zip. */
+  function setDownloadMode(mode) {
+    downloadMode = mode;
+    downloadModeInputs.forEach((input) => { input.checked = input.value === mode; });
+    if (wholeFolderConfirm) wholeFolderConfirm.checked = false;
+    renderDownloadModeUI();
+  }
+
+  /** Option B warning box, the partial-output note (Option A only) and Generate's enabled state. */
+  function renderDownloadModeUI() {
+    const whole = downloadMode === DOWNLOAD_MODE_WHOLE;
+    renderPartialOutputNote(whole ? null : lastSelectedCount, whole ? null : lastTotalCount);
+    if (wholeFolderWarning) {
+      wholeFolderWarning.classList.toggle("hidden", !whole);
+      if (whole) {
+        const info = describeWholeFolderOutput(lastAllReadable.map((f) => f.path), lastAllRaw.map((f) => f.path), lastScope);
+        const fileWord = info.unchangedCount === 1 ? "file" : "files";
+        wholeFolderWarningText.textContent = `${info.unchangedCount} ${fileWord} will be copied unchanged and may contain real secrets. Do not share this download.`;
+        wholeFolderCounts.innerHTML = `<li>Sanitized: <strong>${info.sanitizedCount}</strong></li>`
+          + `<li>Copied unchanged: <strong>${info.unchangedCount}</strong></li>`
+          + `<li>Copied unchanged, skipped as binary or oversized: <strong>${info.unchangedSkippedCount}</strong></li>`;
+        const risky = info.riskyUnchangedPaths;
+        wholeFolderRiskySummary.textContent = `${risky.length} unselected config/code ${risky.length === 1 ? "file" : "files"} the scanner would normally check (most likely to hold secrets)`;
+        wholeFolderRiskyList.innerHTML = risky.map((p) => `<li>${escapeHtml(p)}</li>`).join("");
+        wholeFolderRiskyDetails.classList.toggle("hidden", risky.length === 0);
+      }
+    }
+    if (generateBtn) generateBtn.disabled = currentGenerateBlockReason() === "needs-confirmation";
   }
 
   /** "Partial output" note near Generate/Download whenever selected < total. */
@@ -713,6 +786,7 @@
     generatedZipUrl = null;
     generatedZipBlob = null;
     if (zipEverGenerated) zipStale = true;
+    if (wholeFolderConfirm) wholeFolderConfirm.checked = false;
     updateGenerateDownloadUI();
   }
 
@@ -723,6 +797,7 @@
     generatedZipBlob = null;
     zipEverGenerated = false;
     zipStale = false;
+    if (wholeFolderConfirm) wholeFolderConfirm.checked = false;
     updateGenerateDownloadUI();
   }
 
@@ -1186,6 +1261,7 @@
     const { files: readable, skipped } = await collectFilesFromDirectoryHandle(handle, {
       maxFileBytes: MAX_FILE_BYTES,
       isBinaryByName,
+      keepFile: true,
     });
     // A skipped entry carries the real File object when it could be
     // retrieved (see collectFilesFromDirectoryHandle()) - mirrored into the
@@ -1263,9 +1339,25 @@
   // (an ignore, a restore, or a re-scan) invalidates this specific result
   // via invalidateGeneratedZip() rather than silently letting a stale zip
   // stay downloadable.
+  // Download-mode choice (Option A/B). Changing it invalidates any
+  // generated zip and resets the Option B confirmation, like an ignore.
+  downloadModeInputs.forEach((input) => {
+    input.addEventListener("change", () => {
+      if (!input.checked) return;
+      invalidateGeneratedZip();
+      setDownloadMode(input.value);
+    });
+  });
+  if (wholeFolderConfirm) {
+    wholeFolderConfirm.addEventListener("change", () => renderDownloadModeUI());
+  }
+  setDownloadMode(DEFAULT_DOWNLOAD_MODE); // always the safe default on page load (overrides any browser form restore)
+
   if (generateBtn) {
     generateBtn.addEventListener("click", async () => {
-      if (!lastSanitizedFiles.length) {
+      const blockReason = currentGenerateBlockReason();
+      if (blockReason === "needs-confirmation") return; // button is disabled in this state; never generate unconfirmed
+      if (blockReason === "empty-selection") {
         // Never build a zip from an empty selection (and never fall back
         // to "everything").
         if (staleZipNote) {
@@ -1277,8 +1369,9 @@
       generateBtn.disabled = true;
       generateBtn.textContent = "Generating…";
 
+      const outputFiles = currentOutputFiles();
       const zip = new JSZip();
-      for (const f of lastSanitizedFiles) {
+      for (const f of outputFiles) {
         zip.file(f.path, f.content); // rawFile entries carry a binary-safe File object directly
       }
       const blob = await zip.generateAsync({ type: "blob" });
@@ -1286,6 +1379,7 @@
       if (generatedZipUrl) URL.revokeObjectURL(generatedZipUrl);
       generatedZipBlob = blob;
       generatedZipUrl = URL.createObjectURL(blob);
+      generatedZipName = zipFileNameForMode(downloadMode);
       zipEverGenerated = true;
       zipStale = false;
 
@@ -1299,7 +1393,7 @@
       if (!generatedZipUrl || zipStale) return; // shouldn't be reachable (hidden in that state), but never serve a stale/missing zip
       const a = document.createElement("a");
       a.href = generatedZipUrl;
-      a.download = "sanitized-project.zip";
+      a.download = generatedZipName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -1330,6 +1424,7 @@
             const { files: freshReadable, skipped: freshSkipped } = await collectFilesFromDirectoryHandle(lastScanHandle, {
               maxFileBytes: MAX_FILE_BYTES,
               isBinaryByName,
+              keepFile: true,
             });
             const notSkipped = (f) => !f.path.split("/").some((seg) => SKIP_DIRS.has(seg));
             pendingReadable = freshReadable.filter(notSkipped);
@@ -1381,7 +1476,12 @@
     pendingRootName = null;
     currentTree = null;
     ignoredEntries = [];
-    renderPartialOutputNote(null, null);
+    lastAllReadable = [];
+    lastAllRaw = [];
+    lastScope = new Set();
+    lastSelectedCount = null;
+    lastTotalCount = null;
+    setDownloadMode(DEFAULT_DOWNLOAD_MODE);
     lastScanSource = null;
     lastScanHandle = null;
     scanAgainFallbackWarning = null;
@@ -1433,6 +1533,7 @@
       text: scanAgainSourceNote ? scanAgainSourceNote.textContent : null,
     }),
     getLastScanSource: () => lastScanSource,
+    getDownloadMode: () => downloadMode,
     setLastScanHandle: (handle) => { lastScanHandle = handle; lastScanSource = "handle"; },
     setLastScanSource: (source) => { lastScanSource = source; },
   };

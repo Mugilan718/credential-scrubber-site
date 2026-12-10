@@ -762,6 +762,32 @@ a { color: inherit; }
   margin: 0 0 12px;
 }
 
+.download-mode {
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin: 0 0 12px;
+}
+.download-mode legend { font-size: 13px; font-weight: 600; padding: 0 6px; color: var(--ink); }
+.download-mode-option { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: var(--ink); margin: 4px 0; cursor: pointer; }
+
+/* Option B: a real warning - the download may contain live secrets. */
+.whole-folder-warning {
+  border: 2px solid var(--danger);
+  background: rgba(239, 68, 68, 0.12);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin: 0 0 12px;
+  color: var(--ink);
+  font-size: 13px;
+}
+.whole-folder-warning-title { color: var(--danger); font-weight: 700; font-size: 14px; margin: 0 0 8px; display: flex; gap: 8px; align-items: center; }
+.whole-folder-counts { margin: 0 0 8px; padding-left: 20px; }
+.whole-folder-risky { margin: 0 0 10px; }
+.whole-folder-risky summary { cursor: pointer; }
+.whole-folder-risky ul { margin: 6px 0 0; padding-left: 20px; font-family: ui-monospace, monospace; font-size: 12px; }
+.whole-folder-confirm { display: flex; gap: 8px; align-items: flex-start; font-weight: 600; cursor: pointer; }
+
 .partial-output-note {
   color: var(--ink) !important;
   font-weight: 600;
