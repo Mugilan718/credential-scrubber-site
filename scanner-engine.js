@@ -780,10 +780,120 @@ function quoteWrap(value, replacementText) {
   return replacementText;
 }
 
+// Commented-out config lines (website-only for now). A line that begins,
+// after whitespace, with a comment marker - "#", ";", "//", or "!" in a
+// .properties file - or that is a single-line XML comment wrapping one
+// element/attribute pair (<!-- <password>x</password> -->) often holds a
+// real credential someone "disabled" instead of removing. Such a line is
+// masked in place (marker, spacing, quotes and line count kept) ONLY when
+// all of these hold - a narrower rule than for uncommented lines, because
+// commented config is mostly documentation and sample values (measured: a
+// plain "same as uncommented" rule was mostly noise):
+//   - the remainder has a key/value shape (findKeyValue());
+//   - the key matches one of COMMENTED_SECRET_KEY_SOURCES - the secret-type
+//     subset of the existing key_patterns; never host/url/uri/endpoint/ip/
+//     port/cert/keystore-style names, and no bare "key";
+//   - the value doesn't look like a sample (isCommentedSampleValue()):
+//     shorter than 6 characters, contains a space, a lowercase slug with
+//     no digits (generate-with-openssl-rand), the placeholder allowlist, changeme/
+//     changeit/replace_me, a well-known default (admin, root, guest,
+//     postgres, password, secret, test), contains example/change/sample/
+//     dummy, your_*_here, put-your-*, a run of xxx, one repeated character
+//     (****), <...>, ${...}, {{...}}, %...%, %(...)s, [REDACTED], or exactly this
+//     tool's own output (***REDACTED*** / <PASSWORD_1>).
+// Otherwise the line gets exactly what every comment line got before this
+// existed: redactValuePatternsOnly() on the whole line, so strong value
+// shapes (AWS keys, GitHub/Slack tokens, JWTs, URLs with credentials,
+// private keys) are still caught regardless of the key name. Free text
+// ("# the password is hunter2", "# old password: X") and values with
+// spaces stay undetectable.
+const CONFIG_LINE_COMMENT = /^(?<lead>\s*(?:#+|;+|\/\/+|!)\s*)(?<body>\S.*)$/;
+const CONFIG_XML_COMMENT = /^(?<lead>\s*<!--\s*)(?<body><[^>]*>.*?)(?<tail>\s*-->\s*)$/;
+const COMMENTED_SECRET_KEY_SOURCES = new Set([
+  "password", "passwd", "pwd", "secret", "token", "api[_-]?key", "apikey",
+  "access[_-]?key", "private[_-]?key", "client[_-]?secret", "credential",
+  "db\\.password", "encryption[_-]?key", "signing[_-]?key", "session[_-]?key",
+]);
+// Shorter commented values ("dev", "local") are treated as samples.
+const COMMENTED_MIN_VALUE_LENGTH = 6;
+const COMMENTED_SAMPLE_WORDS = new Set(["changeme", "changeit", "replace_me", "replaceme"]);
+// Well-known default credentials - skipped in COMMENTED lines only (an
+// uncommented password=admin is still masked, like any key-name match).
+const COMMENTED_DEFAULT_VALUES = new Set(["admin", "root", "guest", "postgres", "password", "secret", "test"]);
+// A commented value containing one of these words reads as documentation
+// ("please-change-this-secret", AWS's "...EXAMPLEKEY"). Commented lines
+// only - and a real password containing one of them in a comment is missed.
+const COMMENTED_SAMPLE_SUBSTRING = /example|change|sample|dummy/i;
+
+function splitConfigComment(line, filename) {
+  const xml = CONFIG_XML_COMMENT.exec(line);
+  if (xml) return { lead: xml.groups.lead, body: xml.groups.body, tail: xml.groups.tail };
+  const m = CONFIG_LINE_COMMENT.exec(line);
+  if (!m) return null;
+  if (m.groups.lead.trim() === "!" && !/\.properties$/i.test(filename || "")) return null;
+  return { lead: m.groups.lead, body: m.groups.body, tail: "" };
+}
+
+/**
+ * A value that is EXACTLY this tool's own output - MASK or one complete
+ * "<CATEGORY_N>" placeholder token, optionally in one pair of quotes - so
+ * re-scanning an already-sanitized file adds no findings. Anything more
+ * ("***REDACTED***-suffix", "<PASSWORD_1>x") is not, and is masked as usual.
+ */
+function isOwnRedactionToken(value) {
+  const v = value.trim().replace(/^(["'])(.*)\1$/, "$2");
+  return v === MASK || /^<[A-Z_]+_\d+>$/.test(v);
+}
+
+/** Sample/placeholder-looking value in a COMMENTED config line - not masked there. */
+function isCommentedSampleValue(value) {
+  const v = value.trim().replace(/^(["'])(.*)\1$/, "$2");
+  if (v.length < COMMENTED_MIN_VALUE_LENGTH || /\s/.test(v)) return true;
+  // A slug - lowercase words joined by - _ or . with no digits
+  // ("generate-with-openssl-rand") - reads as an instruction, not a secret.
+  // A single word ("hunter2", "letmeinplease") is NOT a slug.
+  if (/^[a-z]+(?:[-_.][a-z]+)+$/.test(v)) return true;
+  const lower = v.toLowerCase();
+  if (isPlaceholder(v) || COMMENTED_SAMPLE_WORDS.has(lower) || COMMENTED_DEFAULT_VALUES.has(lower)) return true;
+  if (COMMENTED_SAMPLE_SUBSTRING.test(v)) return true;
+  if (isOwnRedactionToken(v)) return true;
+  return /^your[_-].*[_-]here$/i.test(v)
+    || /^put[_-]your[_-]/i.test(v)
+    || /^replace[_-]?me$/i.test(v)
+    || /x{3,}/i.test(v)
+    || /^(.)\1*$/.test(v)
+    || /^<.*>$/.test(v)
+    || /^\$\{.*\}$/.test(v)
+    || /^\{\{.*\}\}$/.test(v)
+    || /^%.*%$/.test(v)
+    || /^%\(.*\)s$/.test(v)
+    || /^\[REDACTED\]$/i.test(v);
+}
+
+function redactCommentedConfigLine(line, comment, lineNo, filename, reportEntries, registry) {
+  const [key, value, beforeValue, afterValue] = findKeyValue(comment.body);
+  if (key !== null && !isCommentedSampleValue(value)) {
+    const matched = KEY_PATTERN_SOURCES.filter((src) => COMMENTED_SECRET_KEY_SOURCES.has(src) && keyPatternMatchesStrict(src, key));
+    if (matched.length > 0) {
+      const replacement = registry
+        ? registry.getOrCreate(mostSpecificCategory(matched.map(categoryForKeyPattern)), normalizeValueForIdentity(value))
+        : MASK;
+      reportEntries.push({ file: filename, line: lineNo, key, rule: "key_name_match", before: value, after: replacement });
+      return comment.lead + beforeValue + quoteWrap(value, replacement) + afterValue + comment.tail;
+    }
+  }
+  return redactValuePatternsOnly(line, lineNo, filename, reportEntries, registry);
+}
+
 function redactConfigLine(line, lineNo, filename, reportEntries, registry = null) {
+  const comment = splitConfigComment(line, filename);
+  if (comment) return redactCommentedConfigLine(line, comment, lineNo, filename, reportEntries, registry);
   const [key, value, beforeValue, afterValue] = findKeyValue(line);
   if (key === null) return redactValuePatternsOnly(line, lineNo, filename, reportEntries, registry);
   if (value.trim() === "") return line;
+  // Already this tool's own output (re-scanning a sanitized copy) - nothing
+  // left to mask, so no new finding.
+  if (isOwnRedactionToken(value)) return line;
 
   const matchedPatterns = KEY_PATTERN_SOURCES.filter((src) => keyPatternMatchesStrict(src, key));
 
@@ -975,7 +1085,7 @@ function redactComparisonLiterals(line, lang, lineNo, filename, reportEntries, r
       if (m[0].length === 0) { re.lastIndex++; continue; }
       if (!comparisonNameOk(m)) continue;
       const lit = comparisonLiteral(m);
-      if (!lit || lit.value.trim() === "" || alreadyRedactedText(lit.value, registry) || isPlaceholder(lit.value)) continue;
+      if (!lit || lit.value.trim() === "" || alreadyRedactedText(lit.value, registry) || isOwnRedactionToken(lit.value) || isPlaceholder(lit.value)) continue;
       if (hits.some((h) => h.start === lit.start)) continue; // two patterns, same literal
       const kw = (m.groups && m.groups.kw ? m.groups.kw : "").toLowerCase();
       hits.push({ start: lit.start, value: lit.value, category: COMPARISON_KEYWORD_CATEGORY[kw] || DEFAULT_CATEGORY });
@@ -1008,7 +1118,7 @@ function redactCodeLine(line, lang, lineNo, filename, reportEntries, registry = 
     // (when present) are never the value itself, so this stays correct
     // whether a pattern was boundary-wrapped or not.
     const literalGroupIndex = m ? m.length - 1 : -1;
-    if (m && literalGroupIndex >= 1 && m[literalGroupIndex] !== undefined && m[literalGroupIndex].trim() !== "") {
+    if (m && literalGroupIndex >= 1 && m[literalGroupIndex] !== undefined && m[literalGroupIndex].trim() !== "" && !isOwnRedactionToken(m[literalGroupIndex])) {
       const literalValue = m[literalGroupIndex];
       const start = m.index + m[0].indexOf(literalValue);
       let replacement;
@@ -1956,6 +2066,7 @@ if (typeof module !== "undefined") {
     getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
     reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
     COMPARISON_CODE_PATTERNS, COMPARISON_KEYWORDS, redactComparisonLiterals, comparisonNameOk,
+    COMMENTED_SECRET_KEY_SOURCES, isCommentedSampleValue, isOwnRedactionToken,
     buildOutputFileList, buildNotFullySanitizedReadme, describeWholeFolderOutput,
     generateBlockReason, zipFileNameForMode,
     DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE, DEFAULT_DOWNLOAD_MODE, NOT_FULLY_SANITIZED_README,

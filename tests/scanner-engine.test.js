@@ -25,6 +25,7 @@ const {
   getNodeCheckState, setNodeChecked, filterFilesByCheckedPaths,
   reapplySavedSelection, matchSavedSelection, commonRootFolder, selectionKey,
   COMPARISON_CODE_PATTERNS, COMPARISON_KEYWORDS,
+  COMMENTED_SECRET_KEY_SOURCES, isCommentedSampleValue,
   buildOutputFileList, buildNotFullySanitizedReadme, describeWholeFolderOutput,
   generateBlockReason, zipFileNameForMode,
   DOWNLOAD_MODE_SELECTED, DOWNLOAD_MODE_WHOLE, DEFAULT_DOWNLOAD_MODE, NOT_FULLY_SANITIZED_README,
@@ -2036,7 +2037,7 @@ function outputFixture() {
   const bigBytes = Buffer.alloc(2 * 1024 * 1024 + 100, 0x78);
   const scanned = scanFiles([
     { path: "proj/module-a/src/main/resources/application.properties", content: "spring.datasource.password=SuperSecret123!\n" },
-    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_------FAKEFAKEFAKE1234567890abcd"; }\n' },
+    { path: "proj/module-a/src/main/java/App.java", content: 'public class App { String apiKey = "sk_live_-------FAKEFAKEFAKE1234567890abcd"; }\n' },
     { path: "proj/module-a/src/main/resources/config.yml", content: "server:\n  port: 8080\n" },
   ]);
   const skipped = [
@@ -2428,6 +2429,183 @@ await test("comparison keywords are the strong ones only - never bare key or aut
   for (const sources of Object.values(COMPARISON_CODE_PATTERNS)) {
     for (const src of sources) assert.ok(!/\|(?:key|auth)[|)]/.test(src), src);
   }
+});
+
+// -----------------------------------------------------------------------
+// Commented-out config credentials (narrower rule for commented lines)
+// -----------------------------------------------------------------------
+
+function cfgScan(path, content, options) {
+  const r = scanFiles([{ path, content }], options);
+  return { out: r.sanitizedFiles[0].content, entries: r.reportEntries, r };
+}
+
+const COMMENTED_MUST_MASK = [
+  [".env", "# DB_PASSWORD=NotARealPass-1", "# DB_PASSWORD=***REDACTED***"],
+  ["application.properties", "# spring.datasource.password=NotARealPass-1", "# spring.datasource.password=***REDACTED***"],
+  ["application.properties", "! db.password=NotARealPass-1", "! db.password=***REDACTED***"],
+  ["config.yml", "# password: NotARealPass-1", "# password: ***REDACTED***"],
+  ["config.yml", "  #   client-secret: 9f8e7d6c5b4a3f2e1d0c", "  #   client-secret: ***REDACTED***"],
+  ["settings.ini", "; password = NotARealPass-1", "; password = ***REDACTED***"],
+  ["app.conf", "# secret_key = NotARealPass-1", "# secret_key = ***REDACTED***"],
+  ["app.conf", "// api_key = NotARealKey-1", "// api_key = ***REDACTED***"],
+  ["web.xml", "<!-- <password>NotARealPass-1</password> -->", "<!-- <password>***REDACTED***</password> -->"],
+  ["web.config", '<!-- <add key="password" value="NotARealPass-1" /> -->', '<!-- <add key="password" value="***REDACTED***" /> -->'],
+  ["values.yaml", '  # DB_PASSWORD: "Helm-Db-Pass-9"', '  # DB_PASSWORD: "***REDACTED***"'],
+  [".env", "# password=hunter2", "# password=***REDACTED***"],
+  [".env", "#OPENAI_API_KEY=sk-proj-FAKE4f7Hq2Lm9Zx1Vb8Nc3Kd", "#OPENAI_API_KEY=***REDACTED***"],
+];
+for (const [file, line, expected] of COMMENTED_MUST_MASK) {
+  await test(`commented config: masked in place - ${file}: ${line}`, () => {
+    const { out, entries } = cfgScan(file, line);
+    assert.strictEqual(out, expected);
+    assert.strictEqual(entries.length, 1);
+    assert.strictEqual(entries[0].rule, "key_name_match");
+  });
+}
+
+// Reproduced cases that were already masked before (code comments) - kept masked.
+const COMMENTED_CODE_STILL_MASKED = [
+  ["App.java", '// String password = "NotARealPass-1";'],
+  ["app.js", '// const password = "NotARealPass-1";'],
+  ["main.go", '// password := "NotARealPass-1"'],
+  ["App.cs", '// string password = "NotARealPass-1";'],
+  ["main.dart", "// final password = 'NotARealPass-1';"],
+  ["app.py", '# password = "NotARealPass-1"'],
+  ["app.js", '/* const apiKey = "NotARealKey-1"; */'],
+  ["app.js", '/*\n  const apiKey = "NotARealKey-2";\n*/'],
+  ["app.py", 'host = "x"  # old password = "NotARealPass-1"'],
+];
+for (const [file, content] of COMMENTED_CODE_STILL_MASKED) {
+  await test(`commented code: still masked - ${file}: ${JSON.stringify(content)}`, () => {
+    const { out } = cfgScan(file, content);
+    assert.ok(!/NotAReal(Pass|Key)-\d/.test(out), out);
+    assert.strictEqual(out.split("\n").length, content.split("\n").length);
+  });
+}
+
+const COMMENTED_DO_NOT_MASK = [
+  [".env", "# Database settings"],
+  [".env", "# TODO: change the password"],
+  [".env", "# the password is hunter2"],
+  [".env", "# old password: NotARealPass-1"],
+  [".env", "# password"],
+  [".env", "# password="],
+  [".env", "# password = changeme"],
+  [".env", "# DB_PASSWORD=your_password_here"],
+  [".env", "# password=dev"],
+  [".env", "# NEXTAUTH_SECRET=generate-with-openssl-rand"],
+  ["alembic.ini", "; password = %(DB_PASSWORD)s"],
+  [".env", "# password=admin"],
+  [".env", "# POSTGRES_PASSWORD=postgres"],
+  [".env", "# JWT_SECRET=please-change-this-secret"],
+  [".env", "# token=put-your-token-here"],
+  [".env", "# password=replace_me"],
+  [".env", "# api_key=sk_test_-xxx"],
+  [".env", "# password=********"],
+  [".env", "# password=<set-me>"],
+  [".env", "# password=${DB_PASSWORD}"],
+  ["config.yml", "# secret: {{ vault.secret }}"],
+  ["settings.ini", "; token = %WAREHOUSE_TOKEN%"],
+  [".env", "# password=[REDACTED]"],
+  [".env", "# password=***REDACTED***"],
+  [".env", "# password=<PASSWORD_1>"],
+  [".env", "# password: correct horse battery staple"],
+  [".env", "# db.host=prod-db-01.internal"],
+  ["settings.ini", "! password=NotARealPass-1"], // "!" is a comment only in .properties
+  ["deploy.rb", "# password = NotARealPass-1"], // unrecognized type: strong shapes only
+];
+for (const [file, line] of COMMENTED_DO_NOT_MASK) {
+  await test(`commented config: NOT masked - ${file}: ${line}`, () => {
+    const { out, entries } = cfgScan(file, line);
+    assert.strictEqual(out, line);
+    assert.deepStrictEqual(entries, []);
+  });
+}
+
+await test("commented config: strong value shapes are still caught whatever the key name", () => {
+  assert.strictEqual(cfgScan(".env", "# BUILD_ID=AKIAABCDEFGHIJKLMNOP").out, "# BUILD_ID=***REDACTED***");
+  assert.ok(!cfgScan(".env", "# DATABASE_URL=postgres://app:Pg-Pass-42@db/app").out.includes("Pg-Pass-42"));
+});
+
+await test("commented config: sample/non-secret keys fall back to the value-shape checks every comment line already had", () => {
+  // Skipped by the key rule (EXAMPLE / an endpoint name), but still seen by
+  // the pre-existing value patterns - exactly as before this rule existed.
+  for (const line of ["# AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "# endpoint=https://api.internal/v2"]) {
+    const { entries } = cfgScan(".env", line);
+    assert.ok(entries.length >= 1 && entries.every((e) => e.rule !== "key_name_match"), JSON.stringify(entries));
+  }
+});
+
+await test("uncommented config keeps 'key-name match always masks': password=admin and password=postgres are masked", () => {
+  assert.strictEqual(cfgScan(".env", "password=admin").out, "password=***REDACTED***");
+  assert.strictEqual(cfgScan(".env", "POSTGRES_PASSWORD=postgres").out, "POSTGRES_PASSWORD=***REDACTED***");
+  assert.strictEqual(cfgScan(".env", "password=dev").out, "password=***REDACTED***");
+});
+
+await test("commented config: marker, spacing, quotes and line count are preserved", () => {
+  const content = "# header\n  ;   password =  \"Real-Pass-22\"\nhost=db\n#password: 'Real-Pass-33'\n";
+  const { out } = cfgScan("settings.ini", content);
+  assert.strictEqual(out, "# header\n  ;   password =  \"***REDACTED***\"\nhost=***REDACTED***\n#password: '***REDACTED***'\n");
+  assert.strictEqual(out.split("\n").length, content.split("\n").length);
+});
+
+await test("commented config: placeholder mode shares tokens with uncommented lines", () => {
+  const { out } = cfgScan(".env", "DB_PASSWORD=Real-Pass-44\n# DB_PASSWORD=Real-Pass-44\n# OLD_PASSWORD=Real-Pass-55", { placeholderMode: true });
+  assert.strictEqual(out, "DB_PASSWORD=<PASSWORD_1>\n# DB_PASSWORD=<PASSWORD_1>\n# OLD_PASSWORD=<PASSWORD_2>");
+});
+
+await test("commented config: ignore restores the value, and restore-redaction re-masks it", async () => {
+  const line = "# DB_PASSWORD=Real-Pass-66";
+  const scan = scanFiles([{ path: ".env", content: line }]);
+  const ignoreMap = { [ignoreKeyFor(".env", "DB_PASSWORD", "key_name_match")]: await hashValue("Real-Pass-66") };
+  const result = await applyIgnores(scan, ignoreMap);
+  assert.strictEqual(result.reportEntries.length, 0);
+  assert.strictEqual(result.sanitizedFiles[0].content, line);
+  assert.strictEqual(reapplyRedaction(result.sanitizedFiles, result.restoredEntries[0])[0].content, `# DB_PASSWORD=${MASK}`);
+});
+
+await test("idempotence: exact tool output is not re-reported; anything more still is", () => {
+  assert.deepStrictEqual(cfgScan(".env", "password=***REDACTED***").entries, []);
+  assert.deepStrictEqual(cfgScan(".env", 'password="***REDACTED***"').entries, []);
+  assert.deepStrictEqual(cfgScan(".env", 'password="<PASSWORD_1>"').entries, []);
+  const suffix = cfgScan(".env", "password=***REDACTED***-real-suffix");
+  assert.strictEqual(suffix.out, "password=***REDACTED***");
+  assert.strictEqual(suffix.entries.length, 1);
+  const glued = cfgScan(".env", "password=<PASSWORD_1>x");
+  assert.strictEqual(glued.out, "password=***REDACTED***");
+  assert.strictEqual(glued.entries.length, 1);
+});
+
+for (const placeholderMode of [false, true]) {
+  await test(`idempotence: re-scanning an already-sanitized project adds no findings (placeholderMode=${placeholderMode})`, () => {
+    const files = [
+      { path: ".env", content: "DB_PASSWORD=Real-Pass-77\n# OLD_PASSWORD=Real-Pass-88\nAPI_TOKEN='tok-Real-99'" },
+      { path: "web.xml", content: "<password>Real-Pass-11</password>\n<!-- <password>Real-Pass-12</password> -->" },
+      { path: "App.java", content: 'String password = "Real-Pass-13";\nif (password.equals("Real-Pass-14")) {}' },
+      { path: "app.py", content: 'secret = "Real-Pass-15"\nif token == "Real-Pass-16":\n    pass' },
+    ];
+    const first = scanFiles(files, { placeholderMode });
+    assert.ok(first.reportEntries.length >= 8);
+    for (const mode of [false, true]) {
+      const again = scanFiles(first.sanitizedFiles.map((f) => ({ path: f.path, content: f.content })), { placeholderMode: mode });
+      assert.deepStrictEqual(again.reportEntries.map((e) => `${e.file}:${e.line} ${e.rule} ${e.before}`), []);
+      assert.deepStrictEqual(again.sanitizedFiles.map((f) => f.content), first.sanitizedFiles.map((f) => f.content));
+    }
+  });
+}
+
+await test("commented config: secret-type key list has no bare key and no host/url/uri/endpoint/cert/keystore names", () => {
+  const banned = ["key", "auth", "host", "hostname", "url", "uri", "endpoint", "ip[_-]?address", "cert", "keystore", "truststore"];
+  for (const b of banned) assert.ok(!COMMENTED_SECRET_KEY_SOURCES.has(b), b);
+});
+
+await test("isCommentedSampleValue: minimum length 6 and slug-style values", () => {
+  assert.strictEqual(isCommentedSampleValue("abc12"), true);
+  assert.strictEqual(isCommentedSampleValue("hunter2"), false);
+  assert.strictEqual(isCommentedSampleValue("letmeinplease"), false);
+  assert.strictEqual(isCommentedSampleValue("rotate-me-quarterly"), true);
+  assert.strictEqual(isCommentedSampleValue("Rotate-Me-2"), false);
 });
 
 // -----------------------------------------------------------------------
